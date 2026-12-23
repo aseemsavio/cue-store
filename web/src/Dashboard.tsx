@@ -49,10 +49,7 @@ export function Dashboard() {
   return (
     <div className="dash">
       <header className="dash-head">
-        <div>
-          <span className="dash-kicker">Cue Store</span>
-          <h1 className="dash-title">Storage</h1>
-        </div>
+        <h1 className="dash-title">Storage</h1>
         <button
           className="iconbtn"
           type="button"
@@ -72,14 +69,14 @@ export function Dashboard() {
 
       <section className={`metric-grid ${loading && stats ? 'refreshing' : ''}`} aria-label="Storage metrics">
         <article className="metric-card metric-memories" data-metric="memories">
-          <div className="metric-top">
-            <span className="metric-icon">
-              <Database size={18} strokeWidth={1.9} />
+          <div className="metric-main">
+            <span className="metric-label">
+              <Database size={15} strokeWidth={1.9} />
+              Memories
             </span>
-            <span className="metric-label">Memories</span>
-          </div>
-          <div className={`metric-value ${loading && !stats ? 'skeleton' : ''}`}>
-            {loading && !stats ? '000' : value(stats?.memories, loading)}
+            <div className={`metric-value ${loading && !stats ? 'skeleton' : ''}`}>
+              {loading && !stats ? '000' : value(stats?.memories, loading)}
+            </div>
           </div>
           <div className="kind-grid">
             {KINDS.map((k) => (
@@ -96,10 +93,8 @@ export function Dashboard() {
           return (
             <article className="metric-card" data-metric={c.key} key={c.key}>
               <div className="metric-top">
-                <span className="metric-icon">
-                  <Icon size={18} strokeWidth={1.9} />
-                </span>
                 <span className="metric-label">{c.label}</span>
+                <Icon size={16} strokeWidth={1.9} className="metric-icon" />
               </div>
               <div className={`metric-value ${loading && !stats ? 'skeleton' : ''}`}>
                 {loading && !stats ? '000' : value(c.value, loading)}
