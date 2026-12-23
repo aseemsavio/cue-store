@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Boxes, Database, FileText, GitBranch, Layers, RefreshCw, Waypoints } from 'lucide-react'
+import { Boxes, Database, FileText, GitBranch, Layers, Waypoints } from 'lucide-react'
 import { ApiError, api, type StorageStats } from './api'
 
 const KINDS: Array<{ key: keyof StorageStats['kinds']; label: string }> = [
@@ -38,6 +38,14 @@ export function Dashboard() {
     load()
   }, [load])
 
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') load()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [load])
+
   const cards = [
     { key: 'relations', label: 'Graph relations', icon: GitBranch, value: stats?.relations },
     { key: 'entities', label: 'Entities', icon: Boxes, value: stats?.entities },
@@ -48,19 +56,6 @@ export function Dashboard() {
 
   return (
     <div className="dash">
-      <header className="dash-head">
-        <h1 className="dash-title">Storage</h1>
-        <button
-          className="iconbtn"
-          type="button"
-          onClick={load}
-          disabled={loading}
-          aria-label="Refresh"
-        >
-          <RefreshCw size={17} className={loading ? 'spin' : ''} />
-        </button>
-      </header>
-
       {error && (
         <div className="dash-error" role="alert">
           {error}

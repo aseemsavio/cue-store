@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <defs>
+    <mask id="cut">
+      <rect width="32" height="32" fill="white"/>
+      <circle cx="20.5" cy="19.5" r="3.4" fill="black"/>
+    </mask>
+  </defs>
+  <g mask="url(#cut)">
+    <rect x="4" y="4.5" width="17" height="17" rx="5.5" fill="#faa61a" opacity="0.45" transform="rotate(-8 12.5 13)"/>
+    <rect x="11.5" y="10.8" width="17" height="17" rx="5.5" fill="#faa61a"/>
+  </g>
+</svg>

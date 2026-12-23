@@ -1,4 +1,4 @@
-import { Database } from 'lucide-react'
+import { Logo } from './Logo'
 
 export function Login({ authError }: { authError?: string }) {
   const here = window.location.pathname + window.location.search
@@ -13,7 +13,7 @@ export function Login({ authError }: { authError?: string }) {
     <main className="signin">
       <div className="signin-inner">
         <span className="signin-mark" aria-hidden="true">
-          <Database size={24} strokeWidth={1.9} />
+          <Logo size={38} />
         </span>
         <h1 className="signin-title">Cue Store</h1>
         <p className="signin-copy">Temporal memory</p>

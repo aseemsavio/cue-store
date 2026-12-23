@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
     <meta name="description" content="Cue Store: temporal memory database for AI agents" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      try {
+        var theme = localStorage.getItem('cue_store_theme')
+        if (theme !== 'light' && theme !== 'dark') theme = 'dark'
+        document.documentElement.dataset.theme = theme
+        document.querySelector('meta[name="color-scheme"]').setAttribute('content', theme)
+      } catch (e) {}
+    </script>
     <title>Cue Store</title>
   </head>
   <body>

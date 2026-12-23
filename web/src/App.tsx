@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Database, ExternalLink, Eye, Github, LogOut, User as UserIcon, Users } from 'lucide-react'
+import { ExternalLink, Eye, Github, LogOut, Moon, Sun, User as UserIcon, Users } from 'lucide-react'
 import { ApiError, IMPERSONATE_KEY, api, type Whoami } from './api'
 import { Login } from './Login'
 import { Dashboard } from './Dashboard'
 import { Admin } from './Admin'
+import { Logo } from './Logo'
 
 type Page = 'dashboard' | 'admin'
+type Theme = 'dark' | 'light'
 
 function pageFromPath(path: string): Page {
   return path.startsWith('/admin') ? 'admin' : 'dashboard'
+}
+
+function currentTheme(): Theme {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
 }
 
 export default function App() {
@@ -17,6 +23,7 @@ export default function App() {
   const [authError, setAuthError] = useState('')
   const [path, setPath] = useState(() => window.location.pathname)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [theme, setTheme] = useState<Theme>(currentTheme)
   const [version, setVersion] = useState('')
   const [repo, setRepo] = useState('https://github.com/aseemsavio/cue-store')
 
@@ -27,6 +34,17 @@ export default function App() {
     setPath(window.location.pathname)
     setMenuOpen(false)
   }, [])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    const meta = document.querySelector('meta[name="color-scheme"]')
+    if (meta) meta.setAttribute('content', theme)
+    try {
+      localStorage.setItem('cue_store_theme', theme)
+    } catch {
+      // The theme still applies for this page view if storage is unavailable.
+    }
+  }, [theme])
 
   useEffect(() => {
     const onPop = () => {
@@ -134,23 +152,27 @@ export default function App() {
           }}
           aria-label="Cue Store"
         >
-          <span className="brand-dot">
-            <Database size={14} strokeWidth={2} />
+          <span className="brand-mark">
+            <Logo size={28} />
           </span>
           <span className="lbl">Cue Store</span>
         </a>
-        {user.is_admin && (
-          <nav className="topnav" aria-label="Primary">
-            <button
-              type="button"
-              className={`navlink ${page === 'admin' ? 'on' : ''}`}
-              onClick={() => go('/admin')}
-            >
-              <Users size={15} /> Users
-            </button>
-          </nav>
-        )}
         <div className="spacer" />
+        <button
+          className="theme-toggle"
+          type="button"
+          role="switch"
+          aria-checked={theme === 'light'}
+          aria-label="Toggle light mode"
+          title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+          onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        >
+          <span className="theme-track" aria-hidden="true">
+            <Sun size={12} strokeWidth={2.2} className="theme-sun" />
+            <Moon size={12} strokeWidth={2.2} className="theme-moon" />
+            <span className="theme-thumb" />
+          </span>
+        </button>
         <div className="account-wrap">
           <button
             className="iconbtn"
@@ -169,6 +191,14 @@ export default function App() {
                   <b>{impersonating ? impersonating.target_email : user.display_name || user.email}</b>
                   <span>{impersonating ? `via ${impersonating.actor_email}` : user.email}</span>
                 </div>
+                {user.is_admin && (
+                  <>
+                    <button type="button" onClick={() => go('/admin')}>
+                      <Users size={15} /> Users
+                    </button>
+                    <div className="menu-sep" />
+                  </>
+                )}
                 <button type="button" onClick={logout}>
                   <LogOut size={15} /> Sign out
                 </button>

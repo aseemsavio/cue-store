@@ -429,7 +429,13 @@ fn html_escape(s: &str) -> String {
 }
 
 fn append_query(base: &str, pairs: &[(&str, &str)]) -> String {
-    match url::Url::parse(base) {
+    let relative = base.starts_with('/') && !base.starts_with("//");
+    let target = if relative {
+        format!("http://cue-store.invalid{base}")
+    } else {
+        base.to_string()
+    };
+    match url::Url::parse(&target) {
         Ok(mut url) => {
             {
                 let mut qp = url.query_pairs_mut();
@@ -437,7 +443,20 @@ fn append_query(base: &str, pairs: &[(&str, &str)]) -> String {
                     qp.append_pair(k, v);
                 }
             }
-            url.to_string()
+            if relative {
+                let mut out = url.path().to_string();
+                if let Some(q) = url.query() {
+                    out.push('?');
+                    out.push_str(q);
+                }
+                if let Some(f) = url.fragment() {
+                    out.push('#');
+                    out.push_str(f);
+                }
+                out
+            } else {
+                url.to_string()
+            }
         }
         Err(_) => base.to_string(),
     }
@@ -1588,4 +1607,30 @@ pub async fn cli_oauth_client(args: &[String]) -> Result<(), String> {
     println!("token_endpoint_auth_method={auth_method}");
     println!("Store the client_secret now; only its hash is stored.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_query;
+
+    #[test]
+    fn append_query_preserves_relative_return_to() {
+        let loc = append_query(
+            "/auth/login",
+            &[("return_to", "/oauth/authorize?client_id=abc")],
+        );
+        assert_eq!(
+            loc,
+            "/auth/login?return_to=%2Foauth%2Fauthorize%3Fclient_id%3Dabc"
+        );
+    }
+
+    #[test]
+    fn append_query_handles_absolute_redirect() {
+        let loc = append_query(
+            "http://127.0.0.1:57035/callback?x=1",
+            &[("code", "c"), ("state", "s")],
+        );
+        assert_eq!(loc, "http://127.0.0.1:57035/callback?x=1&code=c&state=s");
+    }
 }

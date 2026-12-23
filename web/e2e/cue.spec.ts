@@ -70,7 +70,7 @@ test.describe('Cue Store web UI', () => {
       await expect(page.getByRole('link', { name: 'Cue Store' })).toBeVisible()
       await expect(page.locator('.topnav').getByRole('button', { name: 'Search' })).toHaveCount(0)
       await expect(page.locator('.topnav').getByRole('button', { name: 'Documents' })).toHaveCount(0)
-      await expect(page.getByRole('heading', { name: 'Storage' })).toBeVisible()
+      await expect(page.locator('.topbar').getByRole('button', { name: 'Users' })).toHaveCount(0)
       await expect(page.locator('.metric-card')).toHaveCount(6)
       await expect(page.locator('[data-metric="memories"] .metric-value')).toHaveText(/[1-9]/)
       await expect(page.locator('[data-metric="relations"] .metric-value')).toHaveText(/[1-9]/)
@@ -80,8 +80,18 @@ test.describe('Cue Store web UI', () => {
       await expect(page.locator('.kind-grid')).toContainText('Facts')
     })
 
+    await test.step('theme toggle switches light and dark', async () => {
+      const toggle = page.getByRole('switch', { name: 'Toggle light mode' })
+      await expect(toggle).toBeVisible()
+      await toggle.click()
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+      await toggle.click()
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    })
+
     await test.step('admin users list and impersonation banner', async () => {
-      await page.locator('.topnav').getByRole('button', { name: 'Users' }).click()
+      await page.getByRole('button', { name: 'Account menu' }).click()
+      await page.locator('.menu').getByRole('button', { name: 'Users' }).click()
       await expect(page.getByRole('heading', { name: 'Users' })).toBeVisible()
       const rows = page.locator('.user-row')
       await expect(rows.first()).toBeVisible()
@@ -92,7 +102,7 @@ test.describe('Cue Store web UI', () => {
         await impersonateButton.click()
         const banner = page.locator('.impbanner')
         await expect(banner).toBeVisible()
-        await expect(page.getByRole('heading', { name: 'Storage' })).toBeVisible()
+        await expect(page.locator('.metric-card').first()).toBeVisible()
         await banner.getByRole('button', { name: 'Exit' }).click()
         await expect(page.locator('.impbanner')).toHaveCount(0)
       }

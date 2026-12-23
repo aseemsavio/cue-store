@@ -206,19 +206,20 @@ pub async fn set_payload(
     Ok(())
 }
 
-/// Count stored vector points for a tenant+user scope, including historical rows.
+/// Count currently valid vector points for a tenant+user scope.
 pub async fn count_for_scope(
     state: &AppState,
     tenant_id: &str,
     user_id: &str,
 ) -> Result<i64, ApiError> {
+    let filter = scope_filter(
+        tenant_id,
+        user_id,
+        time::OffsetDateTime::now_utc(),
+        Vec::new(),
+    );
     let body = json!({
-        "filter": {
-            "must": [
-                {"key": "tenant_id", "match": {"value": tenant_id}},
-                {"key": "user_id", "match": {"value": user_id}}
-            ]
-        },
+        "filter": filter,
         "exact": true
     });
     let url = collection_url(state, "/points/count");

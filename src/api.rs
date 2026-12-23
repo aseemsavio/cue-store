@@ -435,25 +435,42 @@ pub async fn stats_handler(
     let actor = require_user(&state, &headers, false).await?;
     let user_id = actor.user_id.to_string();
     let row: StatsRow = sqlx::query_as(
-        r#"SELECT
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2) AS memories,
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2 AND kind='fact') AS facts,
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2 AND kind='preference') AS preferences,
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2 AND kind='event') AS events,
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2 AND kind='skill') AS skills,
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2 AND kind='note') AS notes,
-             (SELECT count(*) FROM memories WHERE tenant_id=$1 AND user_id=$2 AND predicate IS NOT NULL) AS relations,
-             (SELECT count(DISTINCT entity_id) FROM (
-                SELECT subject_id AS entity_id FROM memories
-                WHERE tenant_id=$1 AND user_id=$2 AND subject_id IS NOT NULL
-                UNION
-                SELECT object_id AS entity_id FROM memories
-                WHERE tenant_id=$1 AND user_id=$2 AND object_id IS NOT NULL
-              ) scoped_entities) AS entities,
+        r#"WITH active_memories AS (
+             SELECT kind, predicate, subject_id, object_id
+             FROM memories
+             WHERE tenant_id=$1 AND user_id=$2
+               AND valid_to IS NULL AND valid_from <= now()
+             UNION ALL
+             SELECT kind, predicate, subject_id, object_id
+             FROM memories
+             WHERE tenant_id=$1 AND user_id=$2
+               AND valid_to IS NOT NULL AND valid_to > now() AND valid_from <= now()
+           ),
+           memory_counts AS (
+             SELECT
+               count(*) AS memories,
+               count(*) FILTER (WHERE kind='fact') AS facts,
+               count(*) FILTER (WHERE kind='preference') AS preferences,
+               count(*) FILTER (WHERE kind='event') AS events,
+               count(*) FILTER (WHERE kind='skill') AS skills,
+               count(*) FILTER (WHERE kind='note') AS notes,
+               count(*) FILTER (WHERE predicate IS NOT NULL) AS relations
+             FROM active_memories
+           ),
+           scoped_entities AS (
+             SELECT subject_id AS entity_id FROM active_memories WHERE subject_id IS NOT NULL
+             UNION
+             SELECT object_id AS entity_id FROM active_memories WHERE object_id IS NOT NULL
+           )
+           SELECT
+             mc.memories, mc.facts, mc.preferences, mc.events, mc.skills, mc.notes,
+             mc.relations,
+             (SELECT count(DISTINCT entity_id) FROM scoped_entities) AS entities,
              (SELECT count(*) FROM documents WHERE tenant_id=$1 AND user_id=$2) AS documents,
              (SELECT count(*) FROM document_versions WHERE tenant_id=$1 AND user_id=$2) AS versions,
              (SELECT count(*) FROM chunks c JOIN document_versions dv ON dv.id=c.doc_version_id
-              WHERE dv.tenant_id=$1 AND dv.user_id=$2) AS chunks"#,
+              WHERE dv.tenant_id=$1 AND dv.user_id=$2) AS chunks
+           FROM memory_counts mc"#,
     )
     .bind(&actor.tenant_id)
     .bind(&user_id)
