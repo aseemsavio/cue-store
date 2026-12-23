@@ -1,0 +1,11 @@
+target/
+web/dist/
+web/node_modules/
+.env
+*.log
+pgdata/
+.DS_Store
+opencode.json
+web/test-results/
+playwright-report/
+web/playwright-report/

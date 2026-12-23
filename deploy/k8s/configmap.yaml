@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cue-store-config
+  namespace: cue-store
+  labels:
+    app.kubernetes.io/name: cue-store
+data:
+  APP_ENV: "production"
+  BIND_ADDR: "0.0.0.0:3000"
+  # Replace with your HTTPS origin; it must match the OIDC redirect and OAuth metadata.
+  PUBLIC_ORIGIN: "https://cue.example.com"
+  COOKIE_SECURE: "true"
+  LOG_FORMAT: "json"
+  LOG_LEVEL: "info"
+  # Internal in-cluster dependency URLs.
+  QDRANT_URL: "http://qdrant:6333"
+  QDRANT_COLLECTION: "memories_v1"
+  DGRAPH_URL: "http://dgraph:8080"
+  # Point this at your TEI deployment (external service or the pinned
+  # ghcr.io/huggingface/text-embeddings-inference:cpu-1.8.2 container).
+  EMBEDDING_BASE_URL: "http://embedder.cue-store.svc.cluster.local:80"
+  EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5"
+  EMBEDDING_DIM: "384"
+  EMBED_BATCH: "64"
+  EMBEDDING_TIMEOUT_MS: "10000"
+  READYZ_REQUIRE_EMBEDDER: "true"
+  # OpenID Connect provider (Zitadel, Keycloak, Authentik, etc.).
+  OIDC_ISSUER: "https://id.example.com"
+  OIDC_CLIENT_ID: "REPLACE_WITH_OIDC_CLIENT_ID"
+  OIDC_REDIRECT_URI: "https://cue.example.com/auth/callback"
+  OIDC_SCOPES: "openid profile email offline_access"
+  OIDC_ADMIN_ROLES: "admin"
+  OIDC_ALLOW_UNVERIFIED_EMAIL: "false"
+  OIDC_TENANT_CLAIM: "tenant_id"
+  OIDC_TENANT_FALLBACK_CLAIMS: "org_id,urn:zitadel:iam:user:resourceowner:id,urn:zitadel:iam:org:id"
+  OIDC_PERMISSION_CLAIMS: "scope,roles,permissions,groups,urn:zitadel:iam:org:project:roles"
+  IMPERSONATION_ENABLED: "false"
+  ADMIN_EMAILS: "admin@example.com"
+  SESSION_ACCESS_MINUTES: "30"
+  SESSION_IDLE_DAYS: "30"
+  SESSION_ABSOLUTE_DAYS: "0"
+  OAUTH_ACCESS_TOKEN_MINUTES: "30"
+  OAUTH_REFRESH_IDLE_DAYS: "30"
+  OAUTH_REFRESH_ABSOLUTE_DAYS: "0"
+  OAUTH_DCR_RATE_LIMIT_PER_HOUR: "30"
+  OAUTH_ALLOWED_REDIRECT_ORIGINS: ""
+  MAX_INLINE_TEXT_BYTES: "8192"
+  MAX_DOC_BYTES: "5242880"
+  MAX_CHUNKS: "2000"
+  MAX_CHUNK_BYTES: "32768"
+  MAX_QUERY_LIMIT: "100"
+  RRF_K: "60"
+  DEFAULT_TOKEN_BUDGET: "800"
+  PG_MAX_CONNECTIONS: "10"
+  CUE_STORE_VERSION: "REPLACE_WITH_IMAGE_TAG"

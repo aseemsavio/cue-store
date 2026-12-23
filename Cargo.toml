@@ -1,0 +1,47 @@
+[package]
+name = "cue-store"
+version = "0.0.1"
+edition = "2021"
+
+[[bin]]
+name = "cue-store"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["json"] }
+tokio = { version = "1", features = ["full", "signal"] }
+tower = { version = "0.5", features = ["timeout"] }
+tower-http = { version = "0.6", features = ["fs", "compression-gzip", "trace", "timeout"] }
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls", "uuid", "time", "json", "migrate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+time = { version = "0.3", features = ["macros", "formatting", "parsing", "serde"] }
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+futures-util = "0.3"
+url = "2"
+rust-embed = "8"
+mime_guess = "2"
+cookie = "0.18"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+serde_urlencoded = "0.7"
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "registry", "time"] }
+opentelemetry = { version = "0.27", features = ["trace"] }
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.27", features = ["http-proto", "reqwest-client", "grpc-tonic"] }
+unicode-normalization = "0.1"
+deunicode = "1"
+ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+pkcs8 = { version = "0.10", features = ["pem"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

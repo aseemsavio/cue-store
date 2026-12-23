@@ -1,0 +1,441 @@
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Duration;
+use uuid::Uuid;
+
+use crate::auth::AppState;
+use crate::embed::SparseVec;
+use crate::error::ApiError;
+
+pub const FAR_FUTURE_TS: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+
+pub fn unix_ts(t: time::OffsetDateTime) -> i64 {
+    t.unix_timestamp()
+}
+
+fn collection_url(state: &AppState, suffix: &str) -> String {
+    format!(
+        "{}/collections/{}{}",
+        state.config.qdrant_url, state.config.qdrant_collection, suffix
+    )
+}
+
+fn with_qdrant_auth(state: &AppState, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match &state.config.qdrant_api_key {
+        Some(k) => req.header("api-key", k),
+        None => req,
+    }
+}
+
+async fn qdrant_json(
+    state: &AppState,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<Value>,
+) -> Result<Value, ApiError> {
+    let mut req =
+        with_qdrant_auth(state, state.http.request(method, url)).timeout(Duration::from_secs(5));
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().await.map_err(|e| {
+        state.metrics.inc(
+            "embedder_requests_total",
+            &[("store", "qdrant"), ("status", "error")],
+        );
+        ApiError::IndexingUnavailable(format!("qdrant unavailable: {e}"))
+    })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ApiError::IndexingUnavailable(format!(
+            "qdrant error {}: {}",
+            status.as_u16(),
+            text.chars().take(200).collect::<String>()
+        )));
+    }
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&text)
+        .map_err(|e| ApiError::IndexingUnavailable(format!("qdrant bad response: {e}")))
+}
+
+/// Create the collection and payload indexes if missing. Idempotent.
+pub async fn ensure_collection(state: &AppState) -> Result<(), ApiError> {
+    let url = collection_url(state, "");
+    let exists = with_qdrant_auth(state, state.http.get(&url).timeout(Duration::from_secs(3)))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    if !exists {
+        let body = json!({
+            "vectors": {
+                "dense": {"size": state.config.embedding_dim, "distance": "Cosine"}
+            },
+            "sparse_vectors": {"bm25": {}},
+            "on_disk_payload": true
+        });
+        match with_qdrant_auth(
+            state,
+            state
+                .http
+                .put(&url)
+                .timeout(Duration::from_secs(10))
+                .json(&body),
+        )
+        .send()
+        .await
+        {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => {
+                let status = r.status();
+                let t = r.text().await.unwrap_or_default();
+                if !t.contains("already exists") {
+                    return Err(ApiError::IndexingUnavailable(format!(
+                        "qdrant create collection failed {}: {}",
+                        status.as_u16(),
+                        t.chars().take(200).collect::<String>()
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(ApiError::IndexingUnavailable(format!(
+                    "qdrant unavailable: {e}"
+                )))
+            }
+        }
+    }
+    // Payload indexes are required for fast tenant/scope/validity filtering.
+    let indexes: [(&str, &str); 13] = [
+        ("tenant_id", "keyword"),
+        ("user_id", "keyword"),
+        ("kind", "keyword"),
+        ("memory_kind", "keyword"),
+        ("predicate", "keyword"),
+        ("subject_id", "keyword"),
+        ("object_id", "keyword"),
+        ("source", "keyword"),
+        ("doc_id", "keyword"),
+        ("doc_version_id", "keyword"),
+        ("valid_from_ts", "integer"),
+        ("valid_to_ts", "integer"),
+        ("chunk_no", "integer"),
+    ];
+    for (field, schema) in indexes {
+        let body = json!({"field_name": field, "field_schema": schema});
+        let idx_url = collection_url(state, "/index");
+        let _ = with_qdrant_auth(
+            state,
+            state
+                .http
+                .put(&idx_url)
+                .timeout(Duration::from_secs(5))
+                .json(&body),
+        )
+        .send()
+        .await;
+    }
+    Ok(())
+}
+
+pub struct PointInput {
+    pub id: Uuid,
+    pub dense: Vec<f32>,
+    pub sparse: SparseVec,
+    pub payload: Value,
+}
+
+pub async fn upsert_points(state: &AppState, points: &[PointInput]) -> Result<(), ApiError> {
+    if points.is_empty() {
+        return Ok(());
+    }
+    for batch in points.chunks(128) {
+        let body = json!({
+            "points": batch.iter().map(|p| json!({
+                "id": p.id.to_string(),
+                "vector": {
+                    "dense": p.dense,
+                    "bm25": {"indices": p.sparse.indices, "values": p.sparse.values}
+                },
+                "payload": p.payload
+            })).collect::<Vec<_>>()
+        });
+        let url = collection_url(state, "/points?wait=true");
+        qdrant_json(state, reqwest::Method::PUT, &url, Some(body)).await?;
+    }
+    Ok(())
+}
+
+pub async fn delete_points(state: &AppState, ids: &[Uuid]) -> Result<(), ApiError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for batch in ids.chunks(256) {
+        let body = json!({"points": batch.iter().map(|u| u.to_string()).collect::<Vec<_>>()});
+        let url = collection_url(state, "/points/delete?wait=true");
+        qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
+    }
+    Ok(())
+}
+
+pub async fn delete_by_filter(state: &AppState, filter: Value) -> Result<(), ApiError> {
+    let body = json!({"filter": filter});
+    let url = collection_url(state, "/points/delete?wait=true");
+    qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
+    Ok(())
+}
+
+pub async fn set_payload(
+    state: &AppState,
+    point_ids: &[Uuid],
+    payload: Value,
+) -> Result<(), ApiError> {
+    if point_ids.is_empty() {
+        return Ok(());
+    }
+    for batch in point_ids.chunks(256) {
+        let body = json!({
+            "payload": payload,
+            "points": batch.iter().map(|u| u.to_string()).collect::<Vec<_>>()
+        });
+        let url = collection_url(state, "/points/payload?wait=true");
+        qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
+    }
+    Ok(())
+}
+
+/// Count currently valid vector points for a tenant+user scope.
+pub async fn count_for_scope(
+    state: &AppState,
+    tenant_id: &str,
+    user_id: &str,
+) -> Result<i64, ApiError> {
+    let filter = scope_filter(
+        tenant_id,
+        user_id,
+        time::OffsetDateTime::now_utc(),
+        Vec::new(),
+    );
+    let body = json!({
+        "filter": filter,
+        "exact": true
+    });
+    let url = collection_url(state, "/points/count");
+    let val = qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
+    Ok(val
+        .get("result")
+        .and_then(|r| r.get("count"))
+        .and_then(|c| c.as_i64())
+        .unwrap_or(0))
+}
+
+/// Retrieve only dense vectors for unchanged-chunk reuse. Missing ids are skipped.
+pub async fn retrieve_vectors(
+    state: &AppState,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<f32>>, ApiError> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let url = collection_url(state, "/points");
+    for batch in ids.chunks(256) {
+        let body = json!({
+            "ids": batch.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+            "with_vector": ["dense"],
+            "with_payload": false
+        });
+        let val = qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
+        if let Some(arr) = val.get("result").and_then(|v| v.as_array()) {
+            for item in arr {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let vec = item.get("vector").and_then(|v| {
+                    if let Some(obj) = v.as_object() {
+                        obj.get("dense").and_then(|d| d.as_array()).map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                .collect::<Vec<f32>>()
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(id), Some(vec)) = (id, vec) {
+                    if !vec.is_empty() {
+                        out.insert(id, vec);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Build the Qdrant filter shared by retrieval and query: tenant + user scope,
+/// temporal validity [valid_from, valid_to) at as_of, and optional extra conditions.
+pub fn scope_filter(
+    tenant_id: &str,
+    user_id: &str,
+    as_of: time::OffsetDateTime,
+    extra_must: Vec<Value>,
+) -> Value {
+    let ts = unix_ts(as_of);
+    let mut must = vec![
+        json!({"key": "tenant_id", "match": {"value": tenant_id}}),
+        json!({"key": "user_id", "match": {"value": user_id}}),
+        json!({
+            "key": "valid_from_ts",
+            "range": {"lte": ts}
+        }),
+        json!({
+            "key": "valid_to_ts",
+            "range": {"gt": ts}
+        }),
+    ];
+    must.extend(extra_must);
+    json!({"must": must})
+}
+
+pub struct VectorHit {
+    pub id: Uuid,
+    pub score: f32,
+    #[allow(dead_code)]
+    pub payload: Value,
+}
+
+/// Hybrid dense + sparse BM25 search through the Qdrant Query API. Uses a
+/// prefetch of both retrievers and server-side RRF fusion with k=configured
+/// (`RRF_K`, default 60). When `dense` is None (embedding degraded), runs the
+/// sparse prefetch only.
+pub async fn hybrid_search(
+    state: &AppState,
+    filter: &Value,
+    dense: Option<&[f32]>,
+    sparse: &SparseVec,
+    limit: usize,
+) -> Result<Vec<VectorHit>, ApiError> {
+    let prefetch_limit = (limit * 4).max(40) as u64;
+    let mut prefetch = Vec::new();
+    if let Some(d) = dense {
+        prefetch.push(json!({
+            "query": d,
+            "using": "dense",
+            "limit": prefetch_limit,
+            "filter": filter
+        }));
+    }
+    if !sparse.is_empty() {
+        prefetch.push(json!({
+            "query": {"indices": sparse.indices, "values": sparse.values},
+            "using": "bm25",
+            "limit": prefetch_limit,
+            "filter": filter
+        }));
+    }
+    if prefetch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = if prefetch.len() == 1 {
+        let mut one = prefetch[0].clone();
+        if let Some(o) = one.as_object_mut() {
+            o.insert("limit".into(), json!(limit as u64));
+            o.insert("with_payload".into(), json!(true));
+        }
+        one
+    } else {
+        json!({
+            "prefetch": prefetch,
+            "query": {"rrf": {"k": state.config.rrf_k.max(1.0) as u64}},
+            "limit": limit as u64,
+            "with_payload": true,
+            "filter": filter
+        })
+    };
+    let url = collection_url(state, "/points/query");
+    let val = qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
+    let mut out = Vec::new();
+    if let Some(points) = val
+        .get("result")
+        .and_then(|r| r.get("points"))
+        .and_then(|p| p.as_array())
+    {
+        for p in points {
+            let id = p
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            if let Some(id) = id {
+                out.push(VectorHit {
+                    id,
+                    score: p.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    payload: p.get("payload").cloned().unwrap_or(json!({})),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// App-side RRF fusion (k default 60) used by unit tests and as an explicit,
+/// deterministic combiner for ranked id lists.
+pub fn rrf_fuse(rank_lists: &[Vec<Uuid>], k: f64) -> Vec<(Uuid, f64)> {
+    let mut scores: HashMap<Uuid, f64> = HashMap::new();
+    for list in rank_lists {
+        for (i, id) in list.iter().enumerate() {
+            *scores.entry(*id).or_insert(0.0) += 1.0 / (k + (i as f64) + 1.0);
+        }
+    }
+    let mut out: Vec<(Uuid, f64)> = scores.into_iter().collect();
+    out.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrf_fuses_two_rankings_with_k60() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let fused = rrf_fuse(&[vec![a, b], vec![b, c]], 60.0);
+        // b appears rank 2 and rank 1 -> 1/62 + 1/61
+        assert_eq!(fused[0].0, b);
+        let expected = 1.0 / 62.0 + 1.0 / 61.0;
+        assert!((fused[0].1 - expected).abs() < 1e-12);
+        assert_eq!(fused.len(), 3);
+    }
+
+    #[test]
+    fn scope_filter_contains_tenant_user_and_validity() {
+        let t = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let f = scope_filter("tenant-a", "user-b", t, vec![]);
+        let s = f.to_string();
+        assert!(s.contains("tenant-a") && s.contains("user-b"));
+        assert!(s.contains("valid_from_ts") && s.contains("valid_to_ts"));
+        assert!(s.contains("\"lte\":1700000000") && s.contains("\"gt\":1700000000"));
+    }
+
+    #[test]
+    fn invalid_interval_filter_is_exclusive_at_valid_to() {
+        // At as_of == valid_to_ts the `gt` range excludes the point.
+        let t = time::OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+        let f = scope_filter("t", "u", t, vec![]);
+        let must = f["must"].as_array().unwrap();
+        let to = must
+            .iter()
+            .find(|c| c.get("key").and_then(|k| k.as_str()) == Some("valid_to_ts"))
+            .unwrap();
+        assert_eq!(to["range"]["gt"], 2_000_000_000i64);
+    }
+}

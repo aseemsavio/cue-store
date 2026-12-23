@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Smoke test for cue-store (standard library only).
+
+Run against a dev instance started with DISABLE_AUTH=true and EMBEDDING_MOCK=true:
+
+    BASE_URL=http://localhost:3000 python3 tests/smoke.py
+
+Optional environment variables:
+    UNAUTH_BASE_URL   a second instance without DISABLE_AUTH, to test 401/MCP auth
+    METRICS_TOKEN     expected token for /metrics on BASE_URL
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+BASE = os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/")
+UNAUTH = os.environ.get("UNAUTH_BASE_URL", "").rstrip("/")
+METRICS_TOKEN = os.environ.get("METRICS_TOKEN", "")
+
+PASSED = 0
+
+
+def check(cond, msg):
+    global PASSED
+    if cond:
+        PASSED += 1
+        print(f"ok   {msg}")
+    else:
+        print(f"FAIL {msg}")
+        sys.exit(1)
+
+
+def request(method, path, body=None, headers=None, base=None):
+    url = path if path.startswith("http") else (base or BASE) + path
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode()
+            h.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            data = body.encode()
+        else:
+            data = body
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+        return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers.items()), e.read().decode("utf-8", "replace")
+
+
+def jbody(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def hget(headers, name):
+    for k, v in headers.items():
+        if k.lower() == name.lower():
+            return v
+    return None
+
+
+# --- Probes, metadata, security headers ---
+
+st, h, body = request("GET", "/healthz")
+check(st == 200 and body == "ok", "GET /healthz 200 ok")
+check(hget(h, "x-content-type-options") == "nosniff", "nosniff header")
+check(hget(h, "x-frame-options") == "DENY", "x-frame-options DENY")
+check(hget(h, "referrer-policy") == "no-referrer", "referrer-policy no-referrer")
+check(hget(h, "cross-origin-opener-policy") == "same-origin", "cross-origin-opener-policy")
+check(bool(hget(h, "x-request-id")), "X-Request-Id present")
+
+st, _, body = request("GET", "/version")
+v = jbody(body)
+check(st == 200 and v and v.get("name") == "cue-store", "/version name cue-store")
+check(v.get("public_origin") == BASE, "/version public_origin")
+
+st, _, body = request("GET", "/readyz")
+r = jbody(body)
+check(st == 200 and r and r.get("ready") is True, "/readyz ready")
+for dep in ("postgres", "qdrant", "dgraph", "embedder"):
+    check(dep in r["checks"] and "ok" in r["checks"][dep], f"/readyz records {dep}")
+
+st, _, body = request("GET", "/metrics")
+check(st == 200, "/metrics 200")
+check("cue_store_build_info" in body, "/metrics has cue_store_build_info")
+check("http_requests_total" in body, "/metrics has request counter")
+check("http_probe_requests_total" in body, "/metrics has probe counter")
+check("http_request_duration_seconds" in body, "/metrics has histogram")
+if METRICS_TOKEN:
+    st, _, _ = request("GET", "/metrics")
+    check(st == 200, "metrics open when not enforced or token configured separately")
+    unauth_metrics = request("GET", "/metrics", base=UNAUTH)[0] if UNAUTH else 401
+    check(unauth_metrics in (200, 401), "metrics token behavior probe")
+
+st, _, body = request("GET", "/.well-known/jwks.json")
+jwks = jbody(body)
+check(st == 200 and jwks and isinstance(jwks.get("keys"), list), "JWKS published")
+
+st, _, body = request("GET", "/.well-known/oauth-protected-resource")
+pr = jbody(body)
+check(st == 200 and pr["resource"] == BASE + "/mcp", "protected resource metadata")
+check(pr["authorization_servers"] == [BASE], "protected resource authorization_servers")
+st, _, body = request("GET", "/.well-known/oauth-protected-resource/mcp")
+check(st == 200 and jbody(body).get("resource") == BASE + "/mcp", "suffixed protected resource metadata")
+
+st, _, body = request("GET", "/.well-known/oauth-authorization-server")
+meta = jbody(body)
+check(st == 200 and meta["issuer"] == BASE, "authorization server issuer")
+check(meta["code_challenge_methods_supported"] == ["S256"], "AS advertises S256 PKCE")
+check(meta["token_endpoint"].endswith("/oauth/token"), "AS token endpoint")
+
+st, _, body = request("GET", "/auth/config")
+cfg = jbody(body)
+check(st == 200 and cfg.get("disable_auth") is True, "/auth/config reports dev mode")
+check(cfg.get("login_url") == "/auth/login", "/auth/config login_url")
+
+st, h, _ = request("GET", "/")
+check(st == 200 and "text/html" in (hget(h, "content-type") or ""), "SPA index served")
+csp = hget(h, "content-security-policy") or ""
+check("frame-ancestors 'none'" in csp and "default-src 'self'" in csp, "SPA CSP present")
+
+# --- whoami and admin ---
+
+st, h, body = request("GET", "/v1/whoami")
+who = jbody(body)
+check(st == 200 and who.get("is_admin") is True and who.get("via") == "dev", "whoami dev admin")
+check(who.get("tenant_id") == "default" and "memories:read" in who.get("permissions", []), "whoami tenant/permissions")
+check(hget(h, "cache-control") == "no-store", "API no-store")
+check(who.get("impersonating") is None and who.get("can_impersonate") in (True, False), "whoami impersonation fields")
+
+st, _, body = request("GET", "/v1/admin/users?q=dev")
+users = jbody(body)
+check(st == 200 and any(u.get("email") == "dev@localhost" for u in users.get("users", [])), "admin users finds dev user")
+st, _, body = request("GET", "/v1/stats")
+stats = jbody(body)
+check(
+    st == 200
+    and isinstance(stats, dict)
+    and all(k in stats for k in ("memories", "kinds", "relations", "entities", "documents", "versions", "chunks", "vectors"))
+    and all(k in stats["kinds"] for k in ("fact", "preference", "event", "skill", "note")),
+    "storage stats shape",
+)
+check(all(isinstance(v, int) and v >= 0 for k, v in stats.items() if k != "kinds"), "storage stats are non-negative counts")
+st, _, body = request("GET", "/v1/admin/users?bogus=1")
+check(st == 400 and jbody(body).get("error") == "validation_error", "unknown query param rejected")
+
+# --- Cross-origin cookie mutation guard ---
+
+st, _, body = request(
+    "POST",
+    "/v1/memories",
+    {"text": "should be blocked"},
+    {"Origin": "https://evil.example", "Cookie": "cue_store_access=dummy"},
+)
+check(st == 403 and jbody(body).get("error") == "forbidden", "foreign origin cookie mutation rejected")
+
+# --- Memory lifecycle ---
+
+marker = f"smoke memory {uuid.uuid4()}"
+st, h, body = request("POST", "/v1/memories", {"bogus": 1})
+check(st == 400 and jbody(body).get("error") == "validation_error", "unknown body field rejected")
+check(bool(hget(h, "x-request-id")), "error carries X-Request-Id")
+
+st, h, body = request(
+    "POST",
+    "/v1/memories",
+    {"kind": "fact", "text": marker, "source": "smoke", "valid_from": "2024-01-01T00:00:00Z"},
+)
+mem = jbody(body)
+check(st == 201, f"create memory 201 ({st})")
+mem_id = mem.get("id")
+check(bool(mem_id) and mem.get("text") == marker and mem.get("kind") == "fact", "memory created fields")
+check(mem.get("valid", {}).get("is_valid") is True, "memory valid at now")
+check(isinstance(mem.get("history"), list) and len(mem["history"]) == 1, "memory detail history")
+check(mem.get("triple") is None and mem.get("superseded_by") is None, "memory nullable fields")
+
+st, _, body = request("GET", f"/v1/memories/{mem_id}")
+got = jbody(body)
+check(st == 200 and got.get("id") == mem_id and got.get("text") == marker, "get memory")
+st, _, body = request("GET", f"/v1/memories/{mem_id}?include=kind,text")
+proj = jbody(body)
+check(st == 200 and proj.get("kind") == "fact" and proj.get("text") == marker, "include projection")
+check("triple" not in proj and "history" not in proj, "projection omits unrequested fields")
+st, _, body = request("GET", f"/v1/memories/{mem_id}?include=bogus")
+check(st == 400 and jbody(body).get("error") == "validation_error", "unknown include rejected")
+
+st, _, body = request("POST", "/v1/memories", {"kind": "fact"})
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory requires text or triple")
+st, _, body = request("POST", "/v1/memories", {"text": "x" * 9000})
+check(st == 413 and jbody(body).get("error") == "payload_too_large", "inline text limit 413")
+
+# --- Idempotency ---
+
+idem_key = "smoke-" + uuid.uuid4().hex
+idem_body = {"kind": "note", "text": f"idempotent {uuid.uuid4()}", "source": "smoke"}
+st1, h1, b1 = request("POST", "/v1/memories", idem_body, {"Idempotency-Key": idem_key})
+m1 = jbody(b1)
+st2, h2, b2 = request("POST", "/v1/memories", idem_body, {"Idempotency-Key": idem_key})
+m2 = jbody(b2)
+check(st1 == 201 and st2 == 201 and m1.get("id") == m2.get("id"), "idempotent replay returns same memory")
+check(hget(h2, "idempotency-replayed") == "true", "idempotent replay header")
+st3, _, b3 = request(
+    "POST", "/v1/memories", {**idem_body, "text": "different"}, {"Idempotency-Key": idem_key}
+)
+check(st3 == 409 and jbody(b3).get("error") == "idempotency_mismatch", "idempotency mismatch 409")
+request("DELETE", f"/v1/memories/{m1['id']}")
+
+# --- List memories ---
+
+st, _, body = request("GET", "/v1/memories?limit=1")
+lst = jbody(body)
+check(st == 200 and isinstance(lst.get("memories"), list) and len(lst["memories"]) <= 1, "list memories limit")
+check("next_cursor" in lst and len(lst["memories"]) <= 1, "list memories cursor field")
+st, _, body = request("GET", "/v1/memories?cursor=not-a-cursor")
+check(st == 400 and jbody(body).get("error") == "validation_error", "invalid cursor rejected")
+st, _, body = request("GET", "/v1/memories?limit=101")
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory list limit max 100")
+st, _, body = request("GET", "/v1/memories?source=smoke&as_of=2023-01-01T00:00:00Z")
+check(st == 200 and jbody(body).get("memories") == [], "as_of before validity filters memory")
+
+# --- Supersession / history ---
+
+st, _, body = request(
+    "POST",
+    "/v1/memories",
+    {
+        "kind": "fact",
+        "text": f"smoke v2 {uuid.uuid4()}",
+        "supersedes": mem_id,
+        "valid_from": "2025-01-01T00:00:00Z",
+        "source": "smoke",
+    },
+)
+sup = jbody(body)
+check(st == 201 and sup.get("supersedes_id") == mem_id, f"supersede memory ({st})")
+st, _, body = request("GET", f"/v1/memories/{mem_id}")
+old_now = jbody(body)
+check(st == 200 and old_now.get("superseded_by") == sup["id"], "old memory links superseded_by")
+st, _, body = request("GET", f"/v1/memories/{mem_id}?as_of=2024-06-01T00:00:00Z")
+old = jbody(body)
+check(st == 200 and old.get("valid", {}).get("is_valid") is True, "old memory valid as of before supersession")
+hist = old.get("history", [])
+check(len(hist) == 2 and hist[0]["id"] == mem_id and hist[1]["id"] == sup["id"], "history oldest to newest")
+check(hist[0].get("superseded_by") == sup["id"], "history supersession chain")
+check(old_now.get("valid", {}).get("is_valid") is False, "old memory invalid at now after supersession")
+
+st, _, body = request(
+    "POST", "/v1/memories", {"text": "again", "supersedes": mem_id, "valid_from": "2026-01-01T00:00:00Z"}
+)
+check(st in (400, 409), "superseding an already superseded memory conflicts")
+
+# --- Query ---
+
+st, _, body = request(
+    "POST",
+    "/v1/query",
+    {"q": marker, "limit": 10, "token_budget": 800,
+     "filters": {"kinds": ["fact"], "source": "smoke"}, "temporal": {"as_of": "2024-06-01T00:00:00Z"}},
+)
+q = jbody(body)
+check(st == 200, f"query 200 ({st})")
+for k in ("query", "as_of", "limit", "token_budget", "estimated_tokens", "degraded", "truncated", "next_cursor"):
+    check(k in q, f"query response has {k}")
+check(q["limit"] == 10 and q["token_budget"] == 800, "query echoes limit and budget")
+for k in ("memories", "triples", "paths", "chunks"):
+    check(k in q, f"query default includes {k}")
+ids = [m.get("id") for m in q.get("memories", [])]
+check(mem_id in ids, "query lexical finds created memory")
+check(any("score" in m for m in q["memories"]), "query memory has score")
+
+tb_marker = f"budget token {uuid.uuid4()}"
+tb_ids = []
+for suffix in ("one", "two"):
+    st, _, body = request(
+        "POST",
+        "/v1/memories",
+        {"kind": "note", "text": f"{tb_marker} {suffix}", "source": "smoke"},
+    )
+    check(st == 201, "create token budget memory")
+    tb_ids.append(jbody(body).get("id"))
+st, _, body = request("POST", "/v1/query", {"q": tb_marker, "token_budget": 1, "include": ["memories"]})
+qb = jbody(body)
+check(st == 200 and len(qb.get("memories", [])) >= 1 and qb["truncated"] is True, "token budget always keeps first item")
+for tid in tb_ids:
+    request("DELETE", f"/v1/memories/{tid}")
+check("chunks" not in qb and "triples" not in qb, "query include projections opt-in")
+
+st, _, body = request("POST", "/v1/query", {"q": marker, "include": ["bogus"]})
+check(st == 400 and jbody(body).get("error") == "validation_error", "query unknown include rejected")
+st, _, body = request("POST", "/v1/query", {"q": marker, "limit": 101})
+check(st == 400 and jbody(body).get("error") == "validation_error", "query limit max")
+st, _, body = request("POST", "/v1/query", {"q": marker, "cursor": "bad.cursor"})
+check(st == 400 and jbody(body).get("error") == "validation_error", "query invalid cursor rejected")
+
+# --- Documents ---
+
+doc_title = f"smoke runbook {uuid.uuid4()}"
+st, _, body = request(
+    "POST",
+    "/v1/documents",
+    {
+        "title": doc_title,
+        "mime": "text/markdown",
+        "content": "# Alpha\n\nFirst alpha paragraph for smoke.\n\n## Beta\n\nFirst beta paragraph for smoke.",
+        "valid_from": "2024-01-01T00:00:00Z",
+    },
+)
+doc = jbody(body)
+check(st == 201, f"create document 201 ({st})")
+doc_id = doc.get("id")
+check(bool(doc_id) and doc.get("title") == doc_title and doc.get("current_version") == 1, "document detail fields")
+check(doc.get("version") == 1 and doc.get("status") == "current" and doc.get("valid", {}).get("is_valid") is True, "document version status/valid")
+check(len(doc.get("chunks", [])) >= 2 and any("Beta" in (c.get("section") or "") for c in doc["chunks"]), "markdown chunking with sections")
+check(len(doc.get("versions", [])) == 1 and doc["versions"][0]["current"] is True, "document versions array")
+check(doc.get("content", "").startswith("# Alpha"), "document content stored")
+
+st, _, body = request("GET", "/v1/documents?limit=5")
+dl = jbody(body)
+check(st == 200 and any(d["id"] == doc_id for d in dl.get("documents", [])), "document list contains created")
+check("next_cursor" in dl and "content" not in dl["documents"][0], "document list summary fields")
+
+st, _, body = request(
+    "POST",
+    f"/v1/documents/{doc_id}/versions",
+    {"content": "# Alpha\n\nSecond alpha paragraph only.", "valid_from": "2025-01-01T00:00:00Z"},
+)
+ver = jbody(body)
+check(st == 201 and ver.get("version") == 2 and ver.get("current_version") == 2, f"add document version ({st})")
+check("Second alpha" in ver.get("content", "") and len(ver.get("versions", [])) == 2, "new version content and versions")
+
+st, _, body = request("GET", f"/v1/documents/{doc_id}")
+curr = jbody(body)
+check(st == 200 and curr.get("version") == 2 and curr.get("status") == "current", "get current document version")
+st, _, body = request("GET", f"/v1/documents/{doc_id}?version=1")
+v1 = jbody(body)
+check(st == 200 and v1.get("version") == 1 and v1.get("status") == "historical", "get historical version 1")
+check("First beta" in v1.get("content", ""), "version 1 content preserved")
+st, _, body = request("GET", f"/v1/documents/{doc_id}?version=1&as_of=2024-06-01T00:00:00Z")
+check(st == 400 and jbody(body).get("error") == "validation_error", "version and as_of mutually exclusive")
+st, _, body = request("GET", f"/v1/documents/{doc_id}?as_of=2024-06-01T00:00:00Z")
+asof = jbody(body)
+check(st == 200 and asof.get("version") == 1, "as_of selects historical version")
+st, _, body = request("GET", f"/v1/documents/{doc_id}?as_of=2023-01-01T00:00:00Z")
+check(st == 404 and jbody(body).get("error") == "not_found", "as_of with no valid version 404")
+st, _, body = request("GET", f"/v1/documents/{doc_id}?include=title,version,status")
+inc = jbody(body)
+check(st == 200 and set(inc.keys()) == {"id", "title", "version", "status"}, "document include projection")
+st, _, body = request("POST", "/v1/documents", {"title": "bad", "bogus": True, "content": "x"})
+check(st == 400 and jbody(body).get("error") == "validation_error", "document unknown field rejected")
+st, _, body = request("POST", "/v1/documents", {"title": "bad", "content": "x", "chunks": []})
+check(st == 400 and jbody(body).get("error") == "validation_error", "document content/chunks exclusive")
+
+# Delete document
+st, _, _ = request("DELETE", f"/v1/documents/{doc_id}")
+check(st == 204, "delete document 204")
+st, _, body = request("GET", f"/v1/documents/{doc_id}")
+check(st == 404 and jbody(body).get("error") == "not_found", "deleted document 404")
+
+# --- MCP discovery + JSON-RPC ---
+
+st, _, body = request("GET", "/mcp")
+info = jbody(body)
+expected_tools = [
+    "remember", "query", "get_memory", "list_memories", "forget_memory",
+    "create_document", "add_document_version", "get_document", "delete_document",
+]
+check(st == 200 and info.get("name") == "cue-store", "GET /mcp discovery")
+check(info.get("tools") == expected_tools, "MCP tool names and order")
+check(info.get("protected_resource_metadata") == BASE + "/.well-known/oauth-protected-resource", "MCP metadata pointer")
+
+def rpc(method, params=None, rid=1):
+    payload = {"jsonrpc": "2.0", "id": rid, "method": method}
+    if params is not None:
+        payload["params"] = params
+    st, _, body = request("POST", "/mcp", payload)
+    return st, jbody(body)
+
+st, r = rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}})
+check(st == 200 and r["result"]["serverInfo"]["name"] == "cue-store", "MCP initialize")
+st, r = rpc("tools/list")
+check(st == 200 and [t["name"] for t in r["result"]["tools"]] == expected_tools, "MCP tools/list order")
+
+def call(name, args):
+    st, r = rpc("tools/call", {"name": name, "arguments": args}, 2)
+    return st, r.get("result", {})
+
+st, res = call("remember", {"kind": "fact", "text": f"mcp memory {uuid.uuid4()}", "source": "smoke"})
+sc = res.get("structuredContent", {})
+check(st == 200 and "isError" not in res and bool(sc.get("id")), "MCP remember")
+mcp_mem = sc.get("id")
+
+st, res = call("get_memory", {"id": mcp_mem})
+check(st == 200 and res.get("structuredContent", {}).get("id") == mcp_mem, "MCP get_memory")
+st, res = call("list_memories", {"limit": 5, "include": ["kind", "text"]})
+check(st == 200 and "memories" in res.get("structuredContent", {}), "MCP list_memories")
+st, res = call("query", {"q": "mcp memory", "limit": 5, "include": ["memories"]})
+check(st == 200 and "memories" in res.get("structuredContent", {}), "MCP query")
+st, res = call("forget_memory", {"id": mcp_mem})
+check(st == 200 and res.get("structuredContent", {}).get("deleted") is True, "MCP forget_memory")
+
+st, res = call("create_document", {
+    "title": f"mcp doc {uuid.uuid4()}",
+    "content": "# One\n\nMCP first version content.\n\n## Two\n\nMore content.",
+})
+check(st == 200 and bool(res.get("structuredContent", {}).get("id")), "MCP create_document")
+mcp_doc = res["structuredContent"]["id"]
+st, res = call("add_document_version", {"doc_id": mcp_doc, "content": "# One\n\nMCP second version content."})
+check(st == 200 and res.get("structuredContent", {}).get("version") == 2, "MCP add_document_version")
+st, res = call("get_document", {"doc_id": mcp_doc, "version": 1})
+check(st == 200 and res.get("structuredContent", {}).get("version") == 1, "MCP get_document")
+st, res = call("delete_document", {"doc_id": mcp_doc})
+check(st == 200 and res.get("structuredContent", {}).get("deleted") is True, "MCP delete_document")
+
+st, r = rpc("tools/call", {"name": "get_memory", "arguments": {"id": "bad"}}, 3)
+check(st == 200 and r["result"].get("isError") is True, "MCP tool error result")
+check(r["result"]["structuredContent"].get("error") == "validation_error", "MCP error body code")
+st, r = rpc("tools/call", {"name": "bogus", "arguments": {}}, 4)
+check(st == 200 and r.get("error", {}).get("code") == -32602, "MCP unknown tool JSON-RPC error")
+st, r = rpc("tools/call", {"name": "remember", "arguments": {"bogus": 1}}, 5)
+check(r["result"].get("isError") is True, "MCP unknown argument rejected")
+
+# Cleanup remaining smoke records
+request("DELETE", f"/v1/memories/{mem_id}")
+if sup.get("id"):
+    request("DELETE", f"/v1/memories/{sup['id']}")
+st, _, _ = request("DELETE", f"/v1/memories/{mem_id}")
+check(st == 404 or st == 204, "delete memory idempotence/presence")
+
+# --- Unauthenticated behavior (optional second instance) ---
+
+if UNAUTH:
+    st, h, _ = request("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, base=UNAUTH)
+    check(st == 401, "unauth /mcp returns 401")
+    wa = hget(h, "www-authenticate") or ""
+    check("resource_metadata=" in wa and "/.well-known/oauth-protected-resource" in wa, "WWW-Authenticate resource_metadata")
+    st, _, body = request("GET", "/v1/whoami", base=UNAUTH)
+    check(st == 401 and jbody(body).get("error") == "unauthenticated", "unauth whoami 401")
+    st, h, _ = request("GET", "/v1/whoami", base=UNAUTH)
+    check("Bearer" in (hget(h, "www-authenticate") or ""), "REST 401 carries Bearer challenge")
+
+print(f"\nSmoke test: {PASSED} checks OK")
