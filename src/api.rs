@@ -322,6 +322,10 @@ pub async fn version(State(state): State<Arc<AppState>>) -> Json<Value> {
     if let Some(sha) = crate::metrics::GIT_SHA {
         v.insert("git_sha".into(), json!(sha));
     }
+    v.insert(
+        "repo".into(),
+        json!("https://github.com/aseemsavio/cue-store"),
+    );
     v.insert("public_origin".into(), json!(state.config.public_origin));
     Json(Value::Object(v))
 }

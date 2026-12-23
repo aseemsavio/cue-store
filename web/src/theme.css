@@ -125,6 +125,15 @@ input { font: inherit; color: var(--ink); }
 .menu .mhead { padding: 8px 10px 10px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
 .menu .mhead b { display: block; font-size: 13px; }
 .menu .mhead span { display: block; font-size: 11.5px; color: var(--ink-3); overflow-wrap: anywhere; }
+.menu .menu-foot {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 6px; padding: 9px 10px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-3); font-size: 11px; letter-spacing: 0.2px;
+  transition: color 0.15s;
+}
+.menu .menu-foot span { flex: 1; }
+.menu .menu-foot:hover { color: var(--ink-2); }
 
 /* sign in */
 .signin {
