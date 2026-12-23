@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Database, Eye, LogOut, User as UserIcon, Users } from 'lucide-react'
+import { Database, ExternalLink, Eye, Github, LogOut, User as UserIcon, Users } from 'lucide-react'
 import { ApiError, IMPERSONATE_KEY, api, type Whoami } from './api'
 import { Login } from './Login'
 import { Dashboard } from './Dashboard'
@@ -17,6 +17,8 @@ export default function App() {
   const [authError, setAuthError] = useState('')
   const [path, setPath] = useState(() => window.location.pathname)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [version, setVersion] = useState('')
+  const [repo, setRepo] = useState('https://github.com/aseemsavio/cue-store')
 
   const go = useCallback((to: string) => {
     if (to !== window.location.pathname + window.location.search) {
@@ -65,6 +67,22 @@ export default function App() {
   useEffect(() => {
     document.title = pageFromPath(path) === 'admin' ? 'Users · Cue Store' : 'Cue Store'
   }, [path])
+
+  useEffect(() => {
+    if (!user) return
+    let live = true
+    api
+      .version()
+      .then((r) => {
+        if (!live) return
+        setVersion(r.version)
+        if (r.repo) setRepo(r.repo)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [user])
 
   useEffect(() => {
     if (user && pageFromPath(path) === 'admin' && !user.is_admin) {
@@ -154,6 +172,17 @@ export default function App() {
                 <button type="button" onClick={logout}>
                   <LogOut size={15} /> Sign out
                 </button>
+                <a
+                  className="menu-foot"
+                  href={repo}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => setMenuOpen(false)}
+                >
+                  <Github size={14} />
+                  <span>{version ? `cue-store v${version}` : 'cue-store'}</span>
+                  <ExternalLink size={11} />
+                </a>
               </div>
             </>
           )}

@@ -128,6 +128,7 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 
 export const api = {
   whoami: () => req<Whoami>('/v1/whoami'),
+  version: () => req<{ version: string; repo?: string; git_sha?: string }>('/version'),
   logout: () => req<void>('/auth/logout', { method: 'POST', skipRefresh: true }),
   stats: () => req<StorageStats>('/v1/stats'),
   adminUsers: (q: string) => req<{ users: AdminUser[] }>(`/v1/admin/users${qs({ q })}`),
