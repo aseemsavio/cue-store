@@ -1,0 +1,347 @@
+name: CI/CD
+
+# Path-scoped checks (frontend, backend) run only for their files; full image
+# builds run only when app source changed (workflow_dispatch runs all).
+# Each architecture builds natively and in parallel (no QEMU).
+# Image jobs: build (matrix: amd64 + arm64) and publish (merge + release).
+# Every app-changing master merge cuts the next patch release: 0.0.1, 0.0.2, ...
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump"
+        required: true
+        default: "patch"
+        type: choice
+        options: [patch, minor, major]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend: ${{ steps.filter.outputs.backend }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'web/**'
+            backend:
+              - 'src/**'
+              - 'migrations/**'
+              - 'tests/**'
+              - 'scripts/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'Dockerfile'
+              - '.dockerignore'
+
+  frontend:
+    name: Frontend
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Build SPA
+        working-directory: web
+        run: npm run build
+
+  backend:
+    name: Backend
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Create embedded web assets placeholder
+        run: |
+          mkdir -p web/dist
+          printf '<!doctype html><title>cue-store</title>\n' > web/dist/index.html
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cue_store
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cue_store"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Keep in sync with the publish job. The version is baked into the binary
+      # so the UI and /metrics report the image tag instead of the crate version.
+      - name: Compute version
+        id: v
+        if: github.event_name != 'pull_request'
+        env:
+          BUMP: ${{ github.event.inputs.bump || 'patch' }}
+        run: |
+          set -euo pipefail
+          at_head="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+          if [ -n "${at_head}" ]; then
+            echo "version=${at_head#v}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1)"
+          if [ -z "${latest}" ]; then
+            version="0.0.1"
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            case "${BUMP}" in
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              *) patch=$((patch + 1)) ;;
+            esac
+            version="${major}.${minor}.${patch}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Native build for this architecture. fmt + unit tests run inside the
+      # builder stage (release profile, artifacts reused), so this is the only
+      # Rust compilation in the pipeline.
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: cue-store:${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version || 'dev' }}
+          labels: |
+            org.opencontainers.image.title=cue-store
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Size gate (<= 15 MiB)
+        run: |
+          size=$(docker image inspect cue-store:${{ matrix.arch }} --format '{{.Size}}')
+          echo "${{ matrix.arch }}: $size bytes"
+          test "$size" -le 15728640
+
+      - name: Smoke test
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run -d --name cue-store-qdrant --network host qdrant/qdrant:v1.21.0
+          docker run -d --name cue-store-dgraph --network host dgraph/standalone:v24.1.9
+          for i in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:6333/readyz >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker run -d --name cue-store-ci --network host \
+            --user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e DISABLE_AUTH=true -e PUBLIC_ORIGIN=http://localhost:3000 \
+            -e APP_ENV=development -e COOKIE_SECURE=false \
+            -e DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cue_store \
+            -e QDRANT_URL=http://127.0.0.1:6333 \
+            -e DGRAPH_URL=http://127.0.0.1:8080 \
+            -e EMBEDDING_MOCK=true -e READYZ_REQUIRE_EMBEDDER=false \
+            -e CURSOR_HMAC_SECRET=ci-smoke-secret-at-least-16-chars \
+            cue-store:amd64
+          for i in $(seq 1 40); do
+            curl -fsS http://localhost:3000/healthz >/dev/null && break
+            sleep 1
+          done
+          for i in $(seq 1 40); do
+            curl -fsS http://localhost:3000/readyz >/dev/null && break
+            sleep 1
+          done
+          python3 tests/smoke.py
+          python3 tests/oauth_flow.py http://localhost:3000
+          curl -fsS http://localhost:3000/metrics | grep -q 'http_requests_total'
+          docker logs cue-store-ci 2>&1 | grep -q '"request_id"'
+
+      - name: Trivy
+        if: matrix.arch == 'amd64'
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: cue-store:amd64
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+
+      - name: Push per-arch image
+        if: github.event_name != 'pull_request'
+        run: |
+          docker tag "cue-store:${{ matrix.arch }}" "$IMAGE:build-${GITHUB_SHA}-${{ matrix.arch }}"
+          docker push "$IMAGE:build-${GITHUB_SHA}-${{ matrix.arch }}"
+
+  publish:
+    name: Publish + release
+    if: github.event_name != 'pull_request' && needs.build.result == 'success'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute version
+        id: v
+        env:
+          BUMP: ${{ github.event.inputs.bump || 'patch' }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin >/dev/null 2>&1 || true
+          at_head="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+          if [ -n "${at_head}" ]; then
+            echo "version=${at_head#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=${at_head}" >> "$GITHUB_OUTPUT"
+            echo "existing=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1)"
+          if [ -z "${latest}" ]; then
+            version="0.0.1"
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            case "${BUMP}" in
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              *) patch=$((patch + 1)) ;;
+            esac
+            version="${major}.${minor}.${patch}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "existing=false" >> "$GITHUB_OUTPUT"
+          echo "Release ${version} (previous: ${latest:-none})"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge arch images into one manifest
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:latest" \
+            "$IMAGE:build-${GITHUB_SHA}-amd64" \
+            "$IMAGE:build-${GITHUB_SHA}-arm64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+      - name: Tag
+        if: steps.v.outputs.existing == 'false'
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG"
+          git push origin "$TAG"
+
+      - name: Release
+        if: steps.v.outputs.existing == 'false'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.v.outputs.tag }}
+          name: cue-store ${{ steps.v.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ```bash
+            docker pull ghcr.io/${{ github.repository }}:${{ steps.v.outputs.version }}
+            docker pull ghcr.io/${{ github.repository }}:latest
+            ```
+
+            `linux/amd64` + `linux/arm64`, built natively, smoke-tested, Trivy-scanned, <= 15 MiB per architecture.

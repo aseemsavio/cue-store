@@ -1,0 +1,152 @@
+name: cue-store
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: cue_store
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_connections=200"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d cue_store"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrantdata:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "/usr/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200' <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  dgraph:
+    image: dgraph/standalone:v24.1.9
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - dgraphdata:/dgraph
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:v3.0.0
+    command: start-from-init --masterkey "${ZITADEL_MASTERKEY:-0123456789abcdef0123456789abcdef}" --tlsMode disabled
+    environment:
+      ZITADEL_MASTERKEY: "${ZITADEL_MASTERKEY:-0123456789abcdef0123456789abcdef}"
+      ZITADEL_EXTERNALDOMAIN: "localhost"
+      ZITADEL_EXTERNALPORT: "8081"
+      ZITADEL_EXTERNALSECURE: "false"
+      ZITADEL_TLS_ENABLED: "false"
+      ZITADEL_DATABASE_POSTGRES_HOST: "db"
+      ZITADEL_DATABASE_POSTGRES_PORT: "5432"
+      ZITADEL_DATABASE_POSTGRES_DATABASE: "zitadel"
+      ZITADEL_DATABASE_POSTGRES_USER_USERNAME: "zitadel"
+      ZITADEL_DATABASE_POSTGRES_USER_PASSWORD: "zitadel"
+      ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE: "disable"
+      ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME: "postgres"
+      ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD: "postgres"
+      ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE: "disable"
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORDCHANGEREQUIRED: "false"
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD: "Password1!"
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/zitadel", "ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+  embedder:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8.2
+    command:
+      - "--model-id"
+      - "BAAI/bge-small-en-v1.5"
+      - "--port"
+      - "80"
+      - "--max-client-batch-size"
+      - "64"
+      - "--auto-truncate"
+    volumes:
+      - modelcache:/data
+    ports:
+      - "127.0.0.1:8082:80"
+    environment:
+      HUGGING_FACE_HUB_TOKEN: "${HUGGING_FACE_HUB_TOKEN:-}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: "postgres://postgres:postgres@db:5432/cue_store"
+      BIND_ADDR: "0.0.0.0:3000"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-http://localhost:3000}"
+      OIDC_ISSUER_INTERNAL: "http://zitadel:8080"
+      QDRANT_URL: "http://qdrant:6333"
+      DGRAPH_URL: "http://dgraph:8080"
+      EMBEDDING_BASE_URL: "http://embedder:80"
+      LOG_FORMAT: "${LOG_FORMAT:-json}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      EMBEDDING_MOCK: "${EMBEDDING_MOCK:-false}"
+      READYZ_REQUIRE_EMBEDDER: "${READYZ_REQUIRE_EMBEDDER:-true}"
+      CUE_STORE_VERSION: "${CUE_STORE_VERSION:-}"
+    healthcheck:
+      test: ["CMD", "/cue-store", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      db:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      dgraph:
+        condition: service_healthy
+      zitadel:
+        condition: service_started
+      embedder:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  qdrantdata:
+  dgraphdata:
+  modelcache:

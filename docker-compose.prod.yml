@@ -1,0 +1,28 @@
+# Production override: app + Postgres + Qdrant + Dgraph, with your own IdP,
+# TLS reverse proxy and embedding service (set EMBEDDING_BASE_URL) in front.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Required: PUBLIC_ORIGIN=https://your-host, strong CURSOR_HMAC_SECRET, JWT_KEYS,
+# OIDC_* for your IdP, EMBEDDING_BASE_URL, and COOKIE_SECURE=true.
+# Postgres, Qdrant and Dgraph are bound to loopback only.
+services:
+  app:
+    environment:
+      APP_ENV: "production"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?set PUBLIC_ORIGIN to your https origin}"
+      COOKIE_SECURE: "true"
+      EMBEDDING_BASE_URL: "${EMBEDDING_BASE_URL:?set EMBEDDING_BASE_URL to your TEI service}"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: !override
+      db:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      dgraph:
+        condition: service_healthy
+  zitadel:
+    profiles:
+      - never
+  embedder:
+    profiles:
+      - never

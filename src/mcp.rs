@@ -1,0 +1,717 @@
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::api;
+use crate::auth::{self, AppState, AuthUser};
+use crate::documents::{self, DetailOptions};
+use crate::error::ApiError;
+use crate::memories;
+use crate::models::{
+    includes_from_vec, parse_time_field, AddVersionRequest, CreateDocumentRequest,
+    CreateMemoryRequest, QueryRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES,
+};
+use crate::query;
+
+fn schema_triple() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string"},
+            "predicate": {"type": "string"},
+            "object": {"type": "string"}
+        },
+        "required": ["subject", "predicate", "object"],
+        "additionalProperties": false
+    })
+}
+
+fn schema_chunk() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "chunk_no": {"type": "integer", "minimum": 0},
+            "text": {"type": "string"},
+            "section": {"type": "string"}
+        },
+        "required": ["chunk_no", "text"],
+        "additionalProperties": false
+    })
+}
+
+pub fn tool_list() -> Value {
+    let tools = vec![
+        (
+            "remember",
+            "Store a memory (text or subject-predicate-object triple) with temporal validity",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["fact", "preference", "event", "skill", "note"]},
+                    "text": {"type": "string"},
+                    "triple": schema_triple(),
+                    "valid_from": {"type": "string"},
+                    "valid_to": {"type": "string"},
+                    "supersedes": {"type": "string"},
+                    "source": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "query",
+            "Hybrid semantic + lexical search over memories and document chunks with temporal as-of support",
+            json!({
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string"},
+                    "filters": {
+                        "type": "object",
+                        "properties": {
+                            "entity": {"type": "string"},
+                            "predicate": {"type": "string"},
+                            "kinds": {"type": "array", "items": {"type": "string"}},
+                            "ids": {"type": "array", "items": {"type": "string"}},
+                            "source": {"type": "string"}
+                        },
+                        "additionalProperties": false
+                    },
+                    "temporal": {
+                        "type": "object",
+                        "properties": {"as_of": {"type": "string"}},
+                        "additionalProperties": false
+                    },
+                    "include": {"type": "array", "items": {"type": "string", "enum": ["memories", "triples", "paths", "chunks"]}},
+                    "limit": {"type": "integer", "minimum": 1},
+                    "token_budget": {"type": "integer", "minimum": 1},
+                    "cursor": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "get_memory",
+            "Get a single memory by id, optionally as of a timestamp, with selected fields",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string", "enum": MEMORY_GET_INCLUDES}},
+                    "as_of": {"type": "string"}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "list_memories",
+            "List memories filtered by kind, predicate, entity or source with HMAC cursors",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "kinds": {"type": "array", "items": {"type": "string"}},
+                    "predicate": {"type": "string"},
+                    "entity": {"type": "string"},
+                    "source": {"type": "string"},
+                    "as_of": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "cursor": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string", "enum": MEMORY_GET_INCLUDES}}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "forget_memory",
+            "Permanently delete a memory by id",
+            json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "create_document",
+            "Create a versioned document from markdown content or explicit chunks",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "mime": {"type": "string"},
+                    "content": {"type": "string"},
+                    "chunks": {"type": "array", "items": schema_chunk()},
+                    "valid_from": {"type": "string"}
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "add_document_version",
+            "Add a new version to an existing document, closing the previous version's validity",
+            json!({
+                "type": "object",
+                "properties": {
+                    "doc_id": {"type": "string"},
+                    "content": {"type": "string"},
+                    "chunks": {"type": "array", "items": schema_chunk()},
+                    "valid_from": {"type": "string"}
+                },
+                "required": ["doc_id"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "get_document",
+            "Get a document version, optionally by version number or as-of timestamp",
+            json!({
+                "type": "object",
+                "properties": {
+                    "doc_id": {"type": "string"},
+                    "version": {"type": "integer", "minimum": 1},
+                    "as_of": {"type": "string"},
+                    "include": {"type": "array", "items": {"type": "string", "enum": DOCUMENT_GET_INCLUDES}}
+                },
+                "required": ["doc_id"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "delete_document",
+            "Permanently delete a document and all of its versions and chunks",
+            json!({
+                "type": "object",
+                "properties": {"doc_id": {"type": "string"}},
+                "required": ["doc_id"],
+                "additionalProperties": false
+            }),
+        ),
+    ];
+    json!(tools
+        .into_iter()
+        .map(|(name, desc, schema)| {
+            json!({"name": name, "description": desc, "inputSchema": schema})
+        })
+        .collect::<Vec<_>>())
+}
+
+fn tool_ok(value: Value) -> Value {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": value
+    })
+}
+
+fn tool_err(err: &ApiError) -> Value {
+    let body = err.body();
+    let text = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into());
+    json!({
+        "isError": true,
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": body
+    })
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, ApiError> {
+    let v = if args.is_null() {
+        json!({})
+    } else {
+        args.clone()
+    };
+    serde_json::from_value::<T>(v)
+        .map_err(|e| ApiError::validation(format!("invalid tool arguments: {e}")))
+}
+
+fn parse_uuid_arg(raw: &str, field: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw.trim()).map_err(|_| ApiError::validation(format!("{field} must be a UUID")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetMemoryArgs {
+    id: String,
+    #[serde(default)]
+    include: Option<Vec<String>>,
+    #[serde(default)]
+    as_of: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMemoriesArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    kinds: Option<Vec<String>>,
+    #[serde(default)]
+    predicate: Option<String>,
+    #[serde(default)]
+    entity: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    include: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdArgs {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddVersionArgs {
+    doc_id: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    chunks: Option<Vec<crate::models::ChunkInput>>,
+    #[serde(default)]
+    valid_from: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetDocumentArgs {
+    doc_id: String,
+    #[serde(default)]
+    version: Option<i32>,
+    #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    include: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocIdArgs {
+    doc_id: String,
+}
+
+async fn call_tool(
+    state: &AppState,
+    actor: &AuthUser,
+    name: &str,
+    args: &Value,
+) -> Result<Value, ApiError> {
+    match name {
+        "remember" => {
+            actor.require(auth::PERM_MEMORIES_WRITE)?;
+            let req: CreateMemoryRequest = parse_args(args)?;
+            let row = memories::create_memory(state, actor, &req).await?;
+            let include: Vec<String> = MEMORY_GET_INCLUDES.iter().map(|s| s.to_string()).collect();
+            let v = memories::memory_detail_json(state, &row, &include, OffsetDateTime::now_utc())
+                .await;
+            Ok(tool_ok(v))
+        }
+        "query" => {
+            actor.require(auth::PERM_MEMORIES_READ)?;
+            let req: QueryRequest = parse_args(args)?;
+            let wants_chunks = req
+                .include
+                .as_ref()
+                .map(|v| v.iter().any(|x| x == "chunks"))
+                .unwrap_or(true);
+            if wants_chunks {
+                actor.require(auth::PERM_DOCUMENTS_READ)?;
+            }
+            let out = query::run_query(state, actor, &req).await?;
+            Ok(tool_ok(out))
+        }
+        "get_memory" => {
+            actor.require(auth::PERM_MEMORIES_READ)?;
+            let a: GetMemoryArgs = parse_args(args)?;
+            let id = parse_uuid_arg(&a.id, "id")?;
+            let include = match a.include {
+                None => MEMORY_GET_INCLUDES.iter().map(|s| s.to_string()).collect(),
+                Some(list) => includes_from_vec(Some(&list), MEMORY_GET_INCLUDES)?,
+            };
+            let as_of = parse_time_field(a.as_of.as_deref(), "as_of")?
+                .unwrap_or_else(OffsetDateTime::now_utc);
+            let row = memories::get_memory_row(state, actor, id).await?;
+            let v = memories::memory_detail_json(state, &row, &include, as_of).await;
+            Ok(tool_ok(v))
+        }
+        "list_memories" => {
+            actor.require(auth::PERM_MEMORIES_READ)?;
+            let a: ListMemoriesArgs = parse_args(args)?;
+            let mut params: HashMap<String, String> = HashMap::new();
+            if let Some(k) = a.kind {
+                params.insert("kind".into(), k);
+            }
+            if let Some(ks) = a.kinds {
+                params.insert("kinds".into(), ks.join(","));
+            }
+            if let Some(p) = a.predicate {
+                params.insert("predicate".into(), p);
+            }
+            if let Some(e) = a.entity {
+                params.insert("entity".into(), e);
+            }
+            if let Some(s) = a.source {
+                params.insert("source".into(), s);
+            }
+            if let Some(t) = a.as_of {
+                params.insert("as_of".into(), t);
+            }
+            if let Some(l) = a.limit {
+                params.insert("limit".into(), l.to_string());
+            }
+            if let Some(c) = a.cursor {
+                params.insert("cursor".into(), c);
+            }
+            if let Some(inc) = a.include {
+                params.insert("include".into(), inc.join(","));
+            }
+            let out = api::mcp_list_memories(state, actor, &params).await?;
+            Ok(tool_ok(out))
+        }
+        "forget_memory" => {
+            actor.require(auth::PERM_MEMORIES_DELETE)?;
+            let a: IdArgs = parse_args(args)?;
+            let id = parse_uuid_arg(&a.id, "id")?;
+            memories::delete_memory(state, actor, id).await?;
+            Ok(tool_ok(json!({"deleted": true, "id": id})))
+        }
+        "create_document" => {
+            actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+            let req: CreateDocumentRequest = parse_args(args)?;
+            let (doc, _ver) = documents::create_document(state, actor, &req).await?;
+            let v = documents::document_detail(
+                state,
+                actor,
+                doc.id,
+                &DetailOptions {
+                    version: None,
+                    as_of: None,
+                    include: Vec::new(),
+                    explicit_include: false,
+                },
+            )
+            .await?;
+            Ok(tool_ok(v))
+        }
+        "add_document_version" => {
+            actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+            let a: AddVersionArgs = parse_args(args)?;
+            let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
+            let req = AddVersionRequest {
+                content: a.content,
+                chunks: a.chunks,
+                valid_from: a.valid_from,
+            };
+            let (_doc, ver) = documents::add_document_version(state, actor, doc_id, &req).await?;
+            let v = documents::document_detail(
+                state,
+                actor,
+                doc_id,
+                &DetailOptions {
+                    version: Some(ver.version),
+                    as_of: None,
+                    include: Vec::new(),
+                    explicit_include: false,
+                },
+            )
+            .await?;
+            Ok(tool_ok(v))
+        }
+        "get_document" => {
+            actor.require(auth::PERM_DOCUMENTS_READ)?;
+            let a: GetDocumentArgs = parse_args(args)?;
+            let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
+            let as_of = parse_time_field(a.as_of.as_deref(), "as_of")?;
+            if a.version.is_some() && as_of.is_some() {
+                return Err(ApiError::validation(
+                    "provide either version or as_of, not both",
+                ));
+            }
+            let (include, explicit_include) = match a.include {
+                None => (
+                    DOCUMENT_GET_INCLUDES
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    false,
+                ),
+                Some(list) => (includes_from_vec(Some(&list), DOCUMENT_GET_INCLUDES)?, true),
+            };
+            let v = documents::document_detail(
+                state,
+                actor,
+                doc_id,
+                &DetailOptions {
+                    version: a.version,
+                    as_of,
+                    include,
+                    explicit_include,
+                },
+            )
+            .await?;
+            Ok(tool_ok(v))
+        }
+        "delete_document" => {
+            actor.require(auth::PERM_DOCUMENTS_DELETE)?;
+            let a: DocIdArgs = parse_args(args)?;
+            let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
+            documents::delete_document(state, actor, doc_id).await?;
+            Ok(tool_ok(json!({"deleted": true, "id": doc_id})))
+        }
+        other => Err(ApiError::NotFound(format!("unknown tool: {other}"))),
+    }
+}
+
+fn mcp_unauthorized(state: &AppState, err: &ApiError) -> Response {
+    let resource_metadata = format!(
+        "{}/.well-known/oauth-protected-resource",
+        state.config.public_origin
+    );
+    let mut resp = (err.status(), Json(err.body())).into_response();
+    if let Ok(v) =
+        HeaderValue::from_str(&format!("Bearer resource_metadata=\"{resource_metadata}\""))
+    {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
+    resp
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str, status: StatusCode) -> Response {
+    (
+        status,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message}
+        })),
+    )
+        .into_response()
+}
+
+pub async fn handle_mcp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match auth::authenticate(&state, &headers, true).await {
+        Ok(u) => u,
+        Err(e) => {
+            if e.status() == StatusCode::UNAUTHORIZED
+                || matches!(
+                    e,
+                    ApiError::MissingTenant(_)
+                        | ApiError::InsufficientScope(_)
+                        | ApiError::Forbidden(_)
+                )
+            {
+                return mcp_unauthorized(&state, &e);
+            }
+            return e.into_response();
+        }
+    };
+    let parsed: Result<Value, _> = if body.is_empty() {
+        Err(serde_json::Error::io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty body",
+        )))
+    } else {
+        serde_json::from_slice(&body)
+    };
+    let body = match parsed {
+        Ok(v) => v,
+        Err(_) => return jsonrpc_error(Value::Null, -32700, "Parse error", StatusCode::OK),
+    };
+    if !body.is_object() {
+        return jsonrpc_error(Value::Null, -32600, "Invalid Request", StatusCode::OK);
+    }
+    let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id_val = body.get("id").cloned();
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    match method {
+        "initialize" => {
+            let proto = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
+            let result = json!({
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "cue-store", "version": crate::metrics::version()}
+            });
+            (
+                StatusCode::OK,
+                Json(json!({"jsonrpc": "2.0", "id": id_val.unwrap_or(Value::Null), "result": result})),
+            )
+                .into_response()
+        }
+        "ping" => (
+            StatusCode::OK,
+            Json(json!({"jsonrpc": "2.0", "id": id_val.unwrap_or(Value::Null), "result": {}})),
+        )
+            .into_response(),
+        "tools/list" => (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id_val.unwrap_or(Value::Null),
+                "result": {"tools": tool_list()}
+            })),
+        )
+            .into_response(),
+        "tools/call" => {
+            let Some(id_val) = id_val else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let known = [
+                "remember",
+                "query",
+                "get_memory",
+                "list_memories",
+                "forget_memory",
+                "create_document",
+                "add_document_version",
+                "get_document",
+                "delete_document",
+            ]
+            .contains(&name);
+            if !known {
+                return jsonrpc_error(
+                    id_val,
+                    -32602,
+                    &format!("unknown tool: {name}"),
+                    StatusCode::OK,
+                );
+            }
+            let out = match call_tool(&state, &actor, name, &args).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if matches!(e, ApiError::Internal(_)) {
+                        tracing::error!(tool = name, error = %e.description(), "mcp tool internal error");
+                    }
+                    tool_err(&e)
+                }
+            };
+            let status = if out.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                "error"
+            } else {
+                "ok"
+            };
+            state.metrics.inc(
+                "mcp_tool_calls_total",
+                &[("tool", name), ("status", status)],
+            );
+            (
+                StatusCode::OK,
+                Json(json!({"jsonrpc": "2.0", "id": id_val, "result": out})),
+            )
+                .into_response()
+        }
+        "notifications/initialized" | "notifications/cancelled" | "notifications/progress" => {
+            StatusCode::ACCEPTED.into_response()
+        }
+        other => {
+            if let Some(id) = id_val {
+                jsonrpc_error(
+                    id,
+                    -32601,
+                    &format!("method not found: {other}"),
+                    StatusCode::OK,
+                )
+            } else {
+                StatusCode::ACCEPTED.into_response()
+            }
+        }
+    }
+}
+
+/// GET /mcp: small discovery payload for humans and health checks. Full
+/// Streamable HTTP JSON-RPC is served on POST /mcp.
+pub async fn mcp_info(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let names: Vec<Value> = tool_list()
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|t| t.get("name").cloned()).collect())
+        .unwrap_or_default();
+    Json(json!({
+        "name": "cue-store",
+        "version": crate::metrics::version(),
+        "protocol": "streamable-http",
+        "protocolVersion": "2025-03-26",
+        "tools": names,
+        "protected_resource_metadata": format!("{}/.well-known/oauth-protected-resource", state.config.public_origin)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_catalog_has_exact_nine_tools() {
+        let list = tool_list();
+        let arr = list.as_array().expect("tool array");
+        assert_eq!(arr.len(), 9);
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "remember",
+                "query",
+                "get_memory",
+                "list_memories",
+                "forget_memory",
+                "create_document",
+                "add_document_version",
+                "get_document",
+                "delete_document"
+            ]
+        );
+        for t in arr {
+            assert_eq!(
+                t.get("inputSchema")
+                    .and_then(|s| s.get("additionalProperties")),
+                Some(&json!(false))
+            );
+        }
+    }
+
+    #[test]
+    fn tool_ok_and_err_shapes() {
+        let ok = tool_ok(json!({"x": 1}));
+        assert!(ok.get("isError").is_none());
+        assert_eq!(ok["structuredContent"]["x"], 1);
+        let err = tool_err(&ApiError::validation("bad"));
+        assert_eq!(err["isError"], true);
+        assert_eq!(err["structuredContent"]["error"], "validation_error");
+        assert_eq!(err["structuredContent"]["error_description"], "bad");
+    }
+
+    #[test]
+    fn args_reject_unknown_fields() {
+        let r: Result<IdArgs, _> = serde_json::from_value(json!({"id": "x", "bogus": true}));
+        assert!(r.is_err());
+    }
+}

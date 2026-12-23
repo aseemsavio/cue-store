@@ -1,0 +1,145 @@
+/* Cue Store app shell and storage dashboard. */
+.topnav { display: flex; align-items: center; gap: 2px; margin-left: 6px; }
+.navlink {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 32px; padding: 0 12px; border-radius: var(--pill);
+  color: var(--ink-2); font-size: 10.5px; font-weight: 700;
+  letter-spacing: 1.2px; text-transform: uppercase;
+  transition: background 0.16s, color 0.16s;
+}
+.navlink:hover { color: var(--ink); background: var(--surface); }
+.navlink.on { color: var(--green); background: var(--green-soft); }
+.account-wrap { position: relative; }
+
+/* Dashboard */
+.dash {
+  position: relative;
+  max-width: 1060px;
+  margin: 0 auto;
+  padding: 34px 18px 92px;
+  animation: pageIn 0.3s var(--ease) both;
+}
+.dash::before {
+  content: "";
+  position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(520px circle at 14% -6%, var(--green-soft), transparent 65%),
+    radial-gradient(460px circle at 92% 12%, rgba(83, 157, 245, 0.07), transparent 68%);
+}
+.dash-head {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
+  margin-bottom: 24px;
+}
+.dash-kicker {
+  display: block; margin-bottom: 5px;
+  color: var(--green-text); font-size: 10px; font-weight: 700;
+  letter-spacing: 1.7px; text-transform: uppercase;
+}
+.dash-title { margin: 0; font-size: 34px; font-weight: 700; letter-spacing: -0.035em; line-height: 1.05; }
+.spin { animation: spin 0.9s linear infinite; }
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  transition: opacity 0.2s var(--ease);
+}
+.metric-grid.refreshing { opacity: 0.7; }
+
+.metric-card {
+  position: relative;
+  min-height: 168px;
+  display: flex; flex-direction: column;
+  padding: 18px;
+  border-radius: 18px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.025), transparent 48%),
+    var(--elev);
+  box-shadow: inset 0 0 0 1px var(--line), 0 18px 38px -32px rgba(0, 0, 0, 0.95);
+  overflow: hidden;
+  animation: riseIn 0.3s var(--ease) both;
+  transition: transform 0.18s var(--ease), box-shadow 0.18s var(--ease), background 0.18s;
+}
+.metric-card:hover {
+  transform: translateY(-2px);
+  box-shadow: inset 0 0 0 1px var(--line-strong), 0 26px 46px -32px rgba(0, 0, 0, 0.95);
+}
+.metric-memories {
+  background:
+    radial-gradient(120% 120% at 100% 0%, var(--green-soft), transparent 56%),
+    var(--elev);
+}
+.metric-top { display: flex; align-items: center; gap: 10px; }
+.metric-icon {
+  flex: none; width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--surface); color: var(--ink-2);
+  transition: transform 0.25s var(--spring);
+}
+.metric-card:hover .metric-icon { transform: scale(1.06); }
+.metric-memories .metric-icon { background: var(--green); color: var(--green-ink); box-shadow: 0 0 0 5px var(--green-soft); }
+.metric-card[data-metric="relations"] .metric-icon { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, var(--surface)); }
+.metric-card[data-metric="entities"] .metric-icon { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, var(--surface)); }
+.metric-card[data-metric="vectors"] .metric-icon { color: var(--green-text); background: var(--green-soft); }
+.metric-card[data-metric="chunks"] .metric-icon { color: #e88ab0; background: rgba(232, 138, 176, 0.12); }
+
+.metric-label {
+  color: var(--ink-2); font-size: 10px; font-weight: 700;
+  letter-spacing: 1.4px; text-transform: uppercase;
+}
+.metric-value {
+  margin-top: auto;
+  padding-top: 16px;
+  font-size: clamp(32px, 4.2vw, 42px);
+  font-weight: 700; line-height: 1; letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+}
+.metric-note {
+  margin-top: 7px;
+  color: var(--ink-3); font-size: 9.5px; font-weight: 700;
+  letter-spacing: 1.1px; text-transform: uppercase;
+}
+.metric-value.skeleton {
+  width: 86px; height: 34px; border-radius: 9px;
+  color: transparent;
+  background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 37%, var(--surface) 63%);
+  background-size: 400% 100%;
+  animation: shimmer 1.3s linear infinite;
+}
+
+.kind-grid {
+  display: flex; flex-wrap: wrap; gap: 5px;
+  margin-top: auto; padding-top: 14px;
+}
+.kind-stat {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 8px; border-radius: var(--pill);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  color: var(--ink-3); font-size: 9px; font-weight: 700;
+  letter-spacing: 0.75px; text-transform: uppercase;
+}
+.kind-stat::before {
+  content: ""; width: 5px; height: 5px; border-radius: 50%;
+  background: currentColor; opacity: 0.9;
+}
+.kind-stat b { color: var(--ink-2); font-weight: 700; font-variant-numeric: tabular-nums; }
+.kind-fact { color: var(--green-text); }
+.kind-fact b { color: var(--ink); }
+.kind-preference { color: var(--warn); }
+.kind-event { color: var(--blue); }
+.kind-skill { color: #c792ea; }
+.kind-note { color: #e88ab0; }
+
+@media (max-width: 860px) {
+  .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 600px) {
+  .dash { padding: 24px 14px 80px; }
+  .dash-head { margin-bottom: 18px; }
+  .dash-title { font-size: 28px; }
+  .metric-grid { grid-template-columns: 1fr; }
+  .metric-card { min-height: 146px; padding: 16px; }
+  .topnav { margin-left: 0; }
+  .navlink { padding: 0 9px; font-size: 9.5px; }
+}

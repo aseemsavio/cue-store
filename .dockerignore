@@ -1,0 +1,11 @@
+.github
+.env
+opencode.json
+target
+web/node_modules
+web/dist
+*.log
+pgdata
+.DS_Store
+docs/assets
+tests
