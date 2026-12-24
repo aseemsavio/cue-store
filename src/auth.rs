@@ -249,19 +249,25 @@ impl AppState {
     }
 }
 
-pub fn prefixed_cookie_name(config: &Config, base: &str) -> String {
+pub fn prefixed_cookie_name(config: &Config, base: &str, path: &str) -> String {
     if config.cookie_secure {
-        format!("__Host-{base}")
+        // Browsers reject a `__Host-` cookie unless it is scoped to Path=/.
+        // Cookies restricted to /auth use the `__Secure-` prefix instead.
+        if path == "/" {
+            format!("__Host-{base}")
+        } else {
+            format!("__Secure-{base}")
+        }
     } else {
         base.to_string()
     }
 }
 
 pub fn access_cookie_name(config: &Config) -> String {
-    prefixed_cookie_name(config, "cue_store_access")
+    prefixed_cookie_name(config, "cue_store_access", "/")
 }
 pub fn refresh_cookie_name(config: &Config) -> String {
-    prefixed_cookie_name(config, "cue_store_refresh")
+    prefixed_cookie_name(config, "cue_store_refresh", "/auth")
 }
 
 pub fn random_token() -> String {
@@ -340,8 +346,13 @@ pub fn get_bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn cookie_lookup(cookies: &HashMap<String, String>, config: &Config, base: &str) -> Option<String> {
-    let pref = prefixed_cookie_name(config, base);
+fn cookie_lookup(
+    cookies: &HashMap<String, String>,
+    config: &Config,
+    base: &str,
+    path: &str,
+) -> Option<String> {
+    let pref = prefixed_cookie_name(config, base, path);
     cookies
         .get(&pref)
         .or_else(|| cookies.get(base))
@@ -351,16 +362,16 @@ fn cookie_lookup(cookies: &HashMap<String, String>, config: &Config, base: &str)
 
 pub fn get_access_cookie(headers: &HeaderMap, config: &Config) -> Option<String> {
     let cookies = parse_cookies(headers);
-    cookie_lookup(&cookies, config, "cue_store_access")
+    cookie_lookup(&cookies, config, "cue_store_access", "/")
 }
 
 pub fn get_refresh_cookie(headers: &HeaderMap, config: &Config) -> Option<String> {
     let cookies = parse_cookies(headers);
-    cookie_lookup(&cookies, config, "cue_store_refresh")
+    cookie_lookup(&cookies, config, "cue_store_refresh", "/auth")
 }
 
 pub fn auth_cookie_name(config: &Config) -> String {
-    prefixed_cookie_name(config, "cue_store_auth")
+    prefixed_cookie_name(config, "cue_store_auth", "/auth")
 }
 
 pub fn make_cookie(
@@ -1653,8 +1664,10 @@ mod tests {
         assert!(!c.contains("Secure"));
         cfg.cookie_secure = true;
         assert_eq!(access_cookie_name(&cfg), "__Host-cue_store_access");
+        assert_eq!(refresh_cookie_name(&cfg), "__Secure-cue_store_refresh");
+        assert_eq!(auth_cookie_name(&cfg), "__Secure-cue_store_auth");
         let c = refresh_cookie(&cfg, "tok");
-        assert!(c.starts_with("__Host-cue_store_refresh=tok") && c.contains("Secure"));
+        assert!(c.starts_with("__Secure-cue_store_refresh=tok") && c.contains("Secure"));
         assert!(c.contains("Path=/auth"));
     }
 

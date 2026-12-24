@@ -115,7 +115,8 @@ work directly. Pre-register a client with an exact callback using
   `kid`), issuer, expiry/nbf with 60s leeway, audience allowlist, `email_verified` required
   by default, tenant claim and permission/role union. See [docs/AUTH.md](docs/AUTH.md).
 - Browser sessions: short-lived EdDSA access cookie plus rotating opaque refresh token
-  family, `HttpOnly; Secure` (HTTPS, `__Host-` prefix) `SameSite=Lax`, 30-day sliding idle
+  family, `HttpOnly; Secure` (HTTPS, `__Host-` prefix for `Path=/` and `__Secure-` for
+  `/auth`) `SameSite=Lax`, 30-day sliding idle
   with reuse detection that revokes the whole family and audits `session.reuse_detected`.
 - Own signing keys: `JWT_KEYS` JSON array of `{kid, private_key_pkcs8_pem}` Ed25519 keys;
   first signs, all verify; `/.well-known/jwks.json` publishes public keys. Production

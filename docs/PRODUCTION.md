@@ -66,8 +66,8 @@ METRICS_TOKEN=<long random, if /metrics is reachable>
 
 Startup **fails fast** if `DISABLE_AUTH=true` in production, if `PUBLIC_ORIGIN` is HTTPS
 and `COOKIE_SECURE=false`, if `CURSOR_HMAC_SECRET` is missing/short/placeholder, or if
-`JWT_KEYS` is missing. Cookies then use the `__Host-` prefix with `Secure; HttpOnly;
-SameSite=Lax`.
+`JWT_KEYS` is missing. Cookies then use the `__Host-` prefix (`Path=/`) or `__Secure-` prefix
+(`Path=/auth`) with `Secure; HttpOnly; SameSite=Lax`.
 
 Register `https://memory.example.com/auth/callback` in your IdP. Add any extra accepted
 token audiences to `OIDC_EXTRA_AUDIENCES` and configure permission/tenant claims as needed

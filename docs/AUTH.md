@@ -18,7 +18,7 @@ from the built-in OAuth 2.1 bridge.
 3. On success cue-store creates a refresh token family in Postgres and sets:
    - `cue_store_access` (or `__Host-cue_store_access` when `COOKIE_SECURE=true`):
      EdDSA JWT, `Path=/`, `HttpOnly`, `SameSite=Lax`, `Max-Age=SESSION_ACCESS_MINUTES`.
-   - `cue_store_refresh`: opaque 256-bit token (stored hashed), `Path=/auth`, `HttpOnly`,
+   - `cue_store_refresh` (or `__Secure-cue_store_refresh` when `COOKIE_SECURE=true`): opaque 256-bit token (stored hashed), `Path=/auth`, `HttpOnly`,
      `SameSite=Lax`, rotating, sliding `SESSION_IDLE_DAYS` (default 30 days).
 4. Browser mutations with a cookie (no `Authorization: Bearer`) require a same-origin
    `Origin` or `Referer`; foreign or missing origin/referer is rejected with `403`.

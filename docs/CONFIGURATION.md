@@ -14,7 +14,7 @@ HTTPS origin.
 | `PUBLIC_ORIGIN` | `http://localhost:3000` | Canonical external origin (no trailing slash). HTTPS enables production guards, HSTS, and secure cookie defaults |
 | `APP_ENV` | `development` | Set `production` to enable strict startup checks even behind proxies. Legacy `ENVIRONMENT` fallback accepted |
 | `DISABLE_AUTH` | `false` | Local dev bypass only; refused in production |
-| `COOKIE_SECURE` | `true` when `PUBLIC_ORIGIN` is HTTPS | Secure + `__Host-` cookie flag. HTTPS + `false` fails startup |
+| `COOKIE_SECURE` | `true` when `PUBLIC_ORIGIN` is HTTPS | Secure cookies; `__Host-` for `Path=/`, `__Secure-` for `/auth`. HTTPS + `false` fails startup |
 
 ## OIDC web login
 
@@ -47,7 +47,8 @@ HTTPS origin.
 | `IMPERSONATION_ENABLED` | `false` | Opt-in admin impersonation (`X-Impersonate-*` headers and admin UI controls) |
 
 Cookies are `HttpOnly; SameSite=Lax`; refresh cookie is `Path=/auth` and access cookie is
-`Path=/`. When `COOKIE_SECURE=true` names get the `__Host-` prefix.
+`Path=/`. When `COOKIE_SECURE=true`, the `Path=/` access cookie gets the `__Host-`
+prefix and the `/auth`-scoped refresh/auth cookies get the `__Secure-` prefix.
 
 ## OAuth bridge (MCP clients)
 
