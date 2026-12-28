@@ -74,6 +74,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/stats", get(api::stats_handler))
         .route("/admin/users", get(api::admin_users))
         .route(
+            "/api-keys",
+            get(api::list_api_keys).post(api::create_api_key),
+        )
+        .route("/api-keys/{id}", delete(api::delete_api_key))
+        .route(
             "/memories",
             get(api::list_memories_handler).post(api::create_memory),
         )

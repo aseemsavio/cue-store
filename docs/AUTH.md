@@ -47,7 +47,25 @@ from the built-in OAuth 2.1 bridge.
 - A cue-store OAuth bridge access token (EdDSA JWT, `iss={PUBLIC_ORIGIN}/oauth`,
   `aud={PUBLIC_ORIGIN}/mcp`), or
 - An OIDC provider JWT validated against provider JWKS, or
-- An opaque token validated with RFC 7662 introspection when `OIDC_INTROSPECTION=true`.
+- An opaque token validated with RFC 7662 introspection when `OIDC_INTROSPECTION=true`, or
+- A cue-store API key (`csk_<id>_<secret>`) for machine-to-machine access to `/v1/*` and
+  `/mcp`.
+
+## API keys
+
+API keys are created by signed-in users (web cookie or local dev bypass) and are managed
+under `/v1/api-keys`; OAuth bridge tokens and API keys themselves cannot create, list, or
+revoke keys, and keys cannot be managed while impersonating.
+
+- The 256-bit secret is shown once at creation. Postgres stores only the key id/prefix and
+  a SHA-256 hash of the full key; comparison is constant time.
+- Each key is bound to its owning user and tenant, inherits their data isolation, and is
+  limited to the explicit permissions chosen at creation (non-empty subset of the caller's
+  permissions).
+- Keys are never admin, cannot impersonate, and can have a 1-365 day expiry. Revoked or
+  expired keys return `401 unauthenticated`. `/v1/whoami` reports `via: "api_key"`.
+- `audit_log` records `api_key.create` and `api_key.revoke`. Successful requests update
+  `last_used_at` best-effort at most once per minute. Delete a user to cascade-revoke keys.
 
 ## Tenants, permissions, and roles
 

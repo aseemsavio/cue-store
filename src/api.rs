@@ -20,10 +20,11 @@ use crate::imports;
 use crate::memories::{self, ListMemoryParams};
 use crate::models::{
     get_includes, parse_json, parse_time_field, AddVersionRequest, AddVersionsBatchRequest,
-    BatchDeleteRelationsRequest, CreateDocumentRequest, CreateDocumentsBatchRequest,
-    CreateImportRequest, CreateMemoriesBatchRequest, CreateMemoryRequest, CreateRelationRequest,
-    CreateRelationsBatchRequest, DeleteDocumentsBatchRequest, DeleteMemoriesBatchRequest,
-    QueryRequest, TraverseRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
+    BatchDeleteRelationsRequest, CreateApiKeyRequest, CreateDocumentRequest,
+    CreateDocumentsBatchRequest, CreateImportRequest, CreateMemoriesBatchRequest,
+    CreateMemoryRequest, CreateRelationRequest, CreateRelationsBatchRequest,
+    DeleteDocumentsBatchRequest, DeleteMemoriesBatchRequest, QueryRequest, TraverseRequest,
+    DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
 };
 use crate::query;
 use crate::relations::{self, ListRelationsParams};
@@ -509,6 +510,189 @@ pub async fn admin_users(
         })
         .collect();
     Ok(Json(json!({"users": users})))
+}
+
+// ---------------- API keys (session-only management) ----------------
+
+#[derive(sqlx::FromRow)]
+struct ApiKeyRow {
+    id: Uuid,
+    name: String,
+    prefix: String,
+    permissions: Vec<String>,
+    created_at: OffsetDateTime,
+    last_used_at: Option<OffsetDateTime>,
+    expires_at: Option<OffsetDateTime>,
+    revoked_at: Option<OffsetDateTime>,
+}
+
+fn api_key_json(r: &ApiKeyRow) -> Value {
+    json!({
+        "id": r.id,
+        "name": r.name,
+        "prefix": r.prefix,
+        "permissions": r.permissions,
+        "created_at": crate::ids::rfc3339(r.created_at),
+        "last_used_at": r.last_used_at.map(crate::ids::rfc3339),
+        "expires_at": r.expires_at.map(crate::ids::rfc3339),
+        "revoked_at": r.revoked_at.map(crate::ids::rfc3339),
+    })
+}
+
+fn require_api_key_manager(actor: &AuthUser) -> Result<(), ApiError> {
+    if actor.via != "cookie" && actor.via != "dev" {
+        return Err(ApiError::Forbidden(
+            "API key management requires a user session".into(),
+        ));
+    }
+    if actor.impersonating.is_some() {
+        return Err(ApiError::Forbidden(
+            "cannot manage API keys while impersonating".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn create_api_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    require_api_key_manager(&actor)?;
+    let req: CreateApiKeyRequest = parse_json(&body)?;
+
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::validation(
+            "name must be between 1 and 100 characters",
+        ));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(ApiError::validation("name contains invalid characters"));
+    }
+    if req.permissions.is_empty() {
+        return Err(ApiError::validation(
+            "permissions must contain at least one permission",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for p in &req.permissions {
+        if !auth::is_known_permission(p) {
+            return Err(ApiError::validation(format!("unknown permission: {p}")));
+        }
+        if !actor.can(p) {
+            return Err(ApiError::Forbidden(format!(
+                "cannot grant permission you do not hold: {p}"
+            )));
+        }
+        if !seen.insert(p.as_str()) {
+            return Err(ApiError::validation(format!("duplicate permission: {p}")));
+        }
+    }
+    let expires_at = match req.expires_in_days {
+        None => None,
+        Some(days) if (1..=365).contains(&days) => {
+            Some(OffsetDateTime::now_utc() + time::Duration::days(days))
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "expires_in_days must be between 1 and 365",
+            ))
+        }
+    };
+    let permissions: Vec<String> = auth::ALL_PERMISSIONS
+        .iter()
+        .filter(|p| seen.contains(*p))
+        .map(|p| p.to_string())
+        .collect();
+
+    let key = auth::generate_api_key();
+    let row: ApiKeyRow = sqlx::query_as(
+        r#"INSERT INTO api_keys
+             (id, tenant_id, user_id, name, prefix, key_hash, permissions, expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           RETURNING id, name, prefix, permissions, created_at, last_used_at, expires_at, revoked_at"#,
+    )
+    .bind(key.id)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id)
+    .bind(&name)
+    .bind(&key.prefix)
+    .bind(&key.key_hash)
+    .bind(&permissions)
+    .bind(expires_at)
+    .fetch_one(&state.pool)
+    .await?;
+
+    auth::audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.user_id.to_string(),
+        "api_key.create",
+        Some(&row.id.to_string()),
+        json!({"name": row.name, "permissions": row.permissions}),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"api_key": api_key_json(&row), "secret": key.raw})),
+    )
+        .into_response())
+}
+
+pub async fn list_api_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    require_api_key_manager(&actor)?;
+    let rows: Vec<ApiKeyRow> = sqlx::query_as(
+        r#"SELECT id, name, prefix, permissions, created_at, last_used_at, expires_at, revoked_at
+           FROM api_keys
+           WHERE tenant_id=$1 AND user_id=$2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 200"#,
+    )
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let keys: Vec<Value> = rows.iter().map(api_key_json).collect();
+    Ok(Json(json!({"api_keys": keys})))
+}
+
+pub async fn delete_api_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    require_api_key_manager(&actor)?;
+    let key_id = parse_uuid_param(&id, "id")?;
+    let row: Option<ApiKeyRow> = sqlx::query_as(
+        r#"UPDATE api_keys
+           SET revoked_at=now(), revoked_reason='revoked'
+           WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL
+           RETURNING id, name, prefix, permissions, created_at, last_used_at, expires_at, revoked_at"#,
+    )
+    .bind(key_id)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("API key not found"))?;
+    auth::audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.user_id.to_string(),
+        "api_key.revoke",
+        Some(&row.id.to_string()),
+        json!({}),
+    )
+    .await;
+    Ok(Json(json!({"api_key": api_key_json(&row)})))
 }
 
 pub async fn create_memory(

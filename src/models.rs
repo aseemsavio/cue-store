@@ -26,6 +26,14 @@ pub const DOCUMENT_GET_INCLUDES: &[&str] = &[
     "versions",
 ];
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    pub permissions: Vec<String>,
+    pub expires_in_days: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateMemoryRequest {

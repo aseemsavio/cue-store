@@ -767,6 +767,35 @@ if sup.get("id"):
 st, _, _ = request("DELETE", f"/v1/memories/{mem_id}")
 check(st == 404 or st == 204, "delete memory idempotence/presence")
 
+# --- API key management (session/dev auth) ---
+
+st, _, body = request("POST", "/v1/api-keys", {
+    "name": "smoke key",
+    "permissions": ["memories:read"],
+    "expires_in_days": 30,
+})
+ak = jbody(body)
+check(st == 201 and ak.get("secret", "").startswith("csk_"), "create API key returns secret once")
+ak_id = ak["api_key"]["id"]
+check(ak["api_key"]["permissions"] == ["memories:read"]
+      and not ak["api_key"]["prefix"].startswith(ak["secret"]),
+      "API key metadata has prefix and scoped permissions")
+st, _, body = request("POST", "/v1/api-keys", {
+    "name": "bad", "permissions": ["memories:read", "memories:read"],
+})
+check(st == 400, "API key duplicate permission rejected")
+st, _, body = request("POST", "/v1/api-keys", {
+    "name": "bad", "permissions": ["memories:read"], "unknown": 1,
+})
+check(st == 400, "API key unknown field rejected")
+st, _, body = request("GET", "/v1/api-keys")
+check(st == 200 and any(k["id"] == ak_id for k in jbody(body).get("api_keys", [])),
+      "list API keys")
+st, _, body = request("DELETE", f"/v1/api-keys/{ak_id}")
+check(st == 200 and jbody(body)["api_key"]["revoked_at"], "revoke API key")
+st, _, _ = request("DELETE", f"/v1/api-keys/{ak_id}")
+check(st == 404, "revoking API key twice returns 404")
+
 # --- Unauthenticated behavior (optional second instance) ---
 
 if UNAUTH:

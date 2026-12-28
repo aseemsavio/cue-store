@@ -20,7 +20,8 @@ are capped at `MAX_DOC_BYTES + 1 MiB`.
 Requests authenticate with either:
 
 - `Authorization: Bearer <token>` — OIDC provider JWT, opaque token via RFC 7662
-  introspection, or a cue-store OAuth bridge access token (`/mcp`), or
+  introspection, a cue-store OAuth bridge access token (`/mcp`), or a cue-store API key
+  (`csk_...`), or
 - the web access cookie from `/auth/callback` (or after `POST /auth/refresh`).
 
 Browser mutations authenticated by cookie and without a Bearer token must send a
@@ -92,7 +93,7 @@ same-origin `Origin` or `Referer`. Foreign, `null`, or missing values return
   "is_admin": false,
   "can_impersonate": false,
   "permissions": ["memories:read", "documents:read"],
-  "via": "oauth|bearer|cookie|dev",
+  "via": "oauth|bearer|cookie|dev|api_key",
   "impersonating": null,
   "impersonating_email": null
 }
@@ -110,6 +111,26 @@ the admin grant/permission; non-admin gets `403 insufficient_scope`). `q` is opt
 ```json
 {"users":[{"id":"uuid","email":"...","display_name":"...","oidc_sub":"...","tenant_id":"...","is_admin":true,"created_at":"RFC3339"}]}
 ```
+
+### API keys
+
+Session-authenticated only (cookie or local dev bypass; API keys and OAuth bearer tokens
+get `403 forbidden`, and impersonating sessions are rejected).
+
+- `POST /v1/api-keys` — body `{"name","permissions":[...],"expires_in_days"?:1..365}`.
+  Permissions must be a non-empty, duplicate-free subset of the caller's permissions.
+  Returns `201` once with the secret:
+
+```json
+{"api_key":{"id":"uuid","name":"ci","prefix":"csk_<id>","permissions":["memories:read"],"created_at":"RFC3339","last_used_at":null,"expires_at":null,"revoked_at":null},"secret":"csk_<id>_<secret>"}
+```
+
+- `GET /v1/api-keys` — caller's own keys (up to 200, newest first); never includes secrets.
+- `DELETE /v1/api-keys/{id}` — revokes the caller's key and returns `{"api_key":{...}}`
+  (`404 not_found` if unknown or already revoked).
+
+Keys are non-admin, cannot impersonate, and authenticate `/v1/*` and `/mcp` as
+`Authorization: Bearer csk_...`. See [AUTH.md](AUTH.md).
 
 ### Storage metrics
 
