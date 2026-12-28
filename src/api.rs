@@ -15,10 +15,14 @@ use crate::cursor;
 use crate::documents::{self, DetailOptions};
 use crate::error::ApiError;
 use crate::graph;
+use crate::idempotency::{self, IdempotencyMeta};
+use crate::imports;
 use crate::memories::{self, ListMemoryParams};
 use crate::models::{
-    get_includes, parse_json, parse_time_field, AddVersionRequest, BatchDeleteRelationsRequest,
-    CreateDocumentRequest, CreateMemoryRequest, CreateRelationRequest, CreateRelationsBatchRequest,
+    get_includes, parse_json, parse_time_field, AddVersionRequest, AddVersionsBatchRequest,
+    BatchDeleteRelationsRequest, CreateDocumentRequest, CreateDocumentsBatchRequest,
+    CreateImportRequest, CreateMemoriesBatchRequest, CreateMemoryRequest, CreateRelationRequest,
+    CreateRelationsBatchRequest, DeleteDocumentsBatchRequest, DeleteMemoriesBatchRequest,
     QueryRequest, TraverseRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
 };
 use crate::query;
@@ -64,61 +68,6 @@ fn csv_param(v: Option<&String>) -> Option<Vec<String>> {
 }
 
 // ---------------- Idempotency ----------------
-
-async fn idempotency_lookup(
-    state: &AppState,
-    tenant_id: &str,
-    key: &str,
-    request_hash: &[u8],
-) -> Result<Option<(StatusCode, Value)>, ApiError> {
-    let row: Option<(Vec<u8>, Option<i32>, Option<Value>)> = sqlx::query_as(
-        "SELECT request_hash, status_code, response FROM idempotency_keys WHERE tenant_id=$1 AND key=$2 AND expires_at > now()",
-    )
-    .bind(tenant_id)
-    .bind(key)
-    .fetch_optional(&state.pool)
-    .await?;
-    if let Some((hash, status_code, response)) = row {
-        if hash.as_slice() != request_hash {
-            return Err(ApiError::IdempotencyMismatch(
-                "idempotency key was already used with a different request".into(),
-            ));
-        }
-        if let (Some(code), Some(body)) = (status_code, response) {
-            let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::CREATED);
-            return Ok(Some((status, body)));
-        }
-    }
-    Ok(None)
-}
-
-async fn idempotency_store(
-    state: &AppState,
-    tenant_id: &str,
-    key: &str,
-    request_hash: &[u8],
-    status: StatusCode,
-    body: &Value,
-) -> Result<(), ApiError> {
-    sqlx::query(
-        r#"INSERT INTO idempotency_keys (tenant_id, key, request_hash, status_code, response, expires_at)
-           VALUES ($1,$2,$3,$4,$5, now() + interval '24 hours')
-           ON CONFLICT (tenant_id, key) DO UPDATE SET
-             request_hash=excluded.request_hash,
-             status_code=excluded.status_code,
-             response=excluded.response,
-             expires_at=excluded.expires_at,
-             created_at=now()"#,
-    )
-    .bind(tenant_id)
-    .bind(key)
-    .bind(request_hash)
-    .bind(status.as_u16() as i32)
-    .bind(body)
-    .execute(&state.pool)
-    .await?;
-    Ok(())
-}
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     match headers.get("idempotency-key") {
@@ -575,7 +524,7 @@ pub async fn create_memory(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -593,8 +542,8 @@ pub async fn create_memory(
     .await;
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -751,6 +700,179 @@ pub async fn delete_memory_handler(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn idem_meta<'a>(
+    tenant_id: &'a str,
+    key: &'a str,
+    request_hash: &'a [u8],
+    status: StatusCode,
+) -> IdempotencyMeta<'a> {
+    IdempotencyMeta {
+        tenant_id,
+        key,
+        request_hash,
+        status_code: status.as_u16() as i32,
+    }
+}
+
+pub async fn create_memories_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_WRITE)?;
+    let req: CreateMemoriesBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
+        memories::create_memories_batch(&state, &actor, &req.memories, Some(meta)).await?
+    } else {
+        memories::create_memories_batch(&state, &actor, &req.memories, None).await?
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn delete_memories_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_DELETE)?;
+    let req: DeleteMemoriesBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::OK);
+        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, Some(meta)).await?
+    } else {
+        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, None).await?
+    };
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+pub async fn create_documents_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+    let req: CreateDocumentsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
+        documents::create_documents_batch(&state, &actor, &req.documents, Some(meta)).await?
+    } else {
+        documents::create_documents_batch(&state, &actor, &req.documents, None).await?
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn add_document_versions_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+    let doc_id = parse_uuid_param(&doc_id, "document id")?;
+    let req: AddVersionsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
+        documents::add_document_versions_batch(&state, &actor, doc_id, &req.versions, Some(meta))
+            .await?
+    } else {
+        documents::add_document_versions_batch(&state, &actor, doc_id, &req.versions, None).await?
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn delete_documents_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_DOCUMENTS_DELETE)?;
+    let req: DeleteDocumentsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::OK);
+        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, Some(meta)).await?
+    } else {
+        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, None).await?
+    };
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+pub async fn create_import_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let req: CreateImportRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::ACCEPTED);
+        imports::enqueue(&state, &actor, &req, Some(meta)).await?
+    } else {
+        imports::enqueue(&state, &actor, &req, None).await?
+    };
+    Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
+pub async fn get_import_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let id = parse_uuid_param(&id, "import id")?;
+    let out = imports::get_status(&state, &actor, id).await?;
+    Ok(Json(out))
+}
+
 pub async fn create_relation_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -763,7 +885,7 @@ pub async fn create_relation_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -775,8 +897,8 @@ pub async fn create_relation_handler(
     let out = relations::relation_json(row, OffsetDateTime::now_utc());
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -800,7 +922,7 @@ pub async fn create_relations_batch_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -814,8 +936,8 @@ pub async fn create_relations_batch_handler(
     let out = json!({"relations": items, "count": items.len()});
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -938,7 +1060,7 @@ pub async fn batch_delete_relations_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -954,7 +1076,15 @@ pub async fn batch_delete_relations_handler(
     let out = json!({"results": results, "batch_id": batch_id, "deleted": deleted.len()});
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(&state, &actor.tenant_id, key, &hash, StatusCode::OK, &out).await?;
+        idempotency::store_pool(
+            &state.pool,
+            &actor.tenant_id,
+            key,
+            &hash,
+            StatusCode::OK,
+            &out,
+        )
+        .await?;
     }
     Ok((StatusCode::OK, Json(out)).into_response())
 }
@@ -1110,7 +1240,7 @@ pub async fn create_document_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -1119,8 +1249,8 @@ pub async fn create_document_handler(
     let out = create_document_response(&state, &actor, doc.id).await?;
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -1146,7 +1276,7 @@ pub async fn add_document_version_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -1166,8 +1296,8 @@ pub async fn add_document_version_handler(
     .await?;
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,

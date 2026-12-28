@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -26,7 +26,7 @@ pub const DOCUMENT_GET_INCLUDES: &[&str] = &[
     "versions",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateMemoryRequest {
     pub kind: Option<String>,
@@ -76,6 +76,44 @@ pub struct BatchDeleteRelationsRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CreateMemoriesBatchRequest {
+    pub memories: Vec<CreateMemoryRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteMemoriesBatchRequest {
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDocumentsBatchRequest {
+    pub documents: Vec<CreateDocumentRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddVersionsBatchRequest {
+    pub versions: Vec<AddVersionRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteDocumentsBatchRequest {
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateImportRequest {
+    pub kind: String,
+    pub memories: Option<Vec<CreateMemoryRequest>>,
+    pub documents: Option<Vec<CreateDocumentRequest>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraverseRequest {
     pub entity: EntityRef,
     pub depth: Option<usize>,
@@ -111,7 +149,7 @@ pub struct QueryRequest {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChunkInput {
     pub chunk_no: i32,
@@ -119,7 +157,7 @@ pub struct ChunkInput {
     pub section: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDocumentRequest {
     pub title: String,
@@ -129,7 +167,7 @@ pub struct CreateDocumentRequest {
     pub valid_from: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddVersionRequest {
     pub content: Option<String>,

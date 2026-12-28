@@ -1,4 +1,6 @@
 use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
+use std::collections::HashSet;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -7,9 +9,13 @@ use crate::cleanup;
 use crate::db::safe_sql;
 use crate::embed::sparse_bm25;
 use crate::error::ApiError;
+use crate::idempotency::{self, IdempotencyMeta};
 use crate::ids::{new_id, rfc3339};
 use crate::models::{parse_time_field, CreateMemoryRequest, MEMORY_KINDS};
+use crate::outbox;
 use crate::vectors::{self, PointInput, FAR_FUTURE_TS};
+
+pub const MAX_MEMORY_BATCH: usize = 100;
 
 pub const MEMORY_COLS: &str = "id, tenant_id, user_id, kind, text, subject_id, predicate, object_id, subject_label, object_label, valid_from, valid_to, created_at, supersedes_id, superseded_by, source";
 
@@ -445,6 +451,407 @@ pub async fn create_memory(
     )
     .await;
     Ok(new_row)
+}
+
+pub struct PreparedMemory {
+    pub id: Uuid,
+    kind: String,
+    text: String,
+    valid_from: OffsetDateTime,
+    valid_to: Option<OffsetDateTime>,
+    supersedes: Option<Uuid>,
+    source: Option<String>,
+    content_hash: Vec<u8>,
+    agent_id: Option<String>,
+}
+
+pub fn memory_row_from_prepared(
+    p: &PreparedMemory,
+    actor: &AuthUser,
+    created_at: OffsetDateTime,
+) -> MemoryRow {
+    MemoryRow {
+        id: p.id,
+        tenant_id: actor.tenant_id.clone(),
+        user_id: actor.user_id.to_string(),
+        kind: p.kind.clone(),
+        text: p.text.clone(),
+        subject_id: None,
+        predicate: None,
+        object_id: None,
+        subject_label: None,
+        object_label: None,
+        valid_from: p.valid_from,
+        valid_to: p.valid_to,
+        created_at,
+        supersedes_id: p.supersedes,
+        superseded_by: None,
+        source: p.source.clone(),
+    }
+}
+
+pub fn memory_batch_json(row: &MemoryRow, as_of: OffsetDateTime) -> Value {
+    memory_projection(row, &[], as_of, true)
+}
+
+/// Validate all requested memories and embed their texts before any durable
+/// state is written. Fails fast with 400/413/503 and no partial writes.
+pub async fn prepare_memories(
+    state: &AppState,
+    actor: &AuthUser,
+    reqs: &[CreateMemoryRequest],
+) -> Result<Vec<PreparedMemory>, ApiError> {
+    if reqs.is_empty() {
+        return Err(ApiError::validation("memories must not be empty"));
+    }
+    if reqs.len() > MAX_MEMORY_BATCH {
+        return Err(ApiError::validation(format!(
+            "memories must not exceed {MAX_MEMORY_BATCH} items"
+        )));
+    }
+    let cfg = &state.config;
+    let mut metas = Vec::with_capacity(reqs.len());
+    let mut texts = Vec::with_capacity(reqs.len());
+    let mut supersede_ids: HashSet<Uuid> = HashSet::new();
+    for req in reqs {
+        let kind = req
+            .kind
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "fact".to_string());
+        if !MEMORY_KINDS.contains(&kind.as_str()) {
+            return Err(ApiError::validation(format!(
+                "kind must be one of: {}",
+                MEMORY_KINDS.join(", ")
+            )));
+        }
+        let valid_from = parse_time_field(req.valid_from.as_deref(), "valid_from")?
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        let valid_to = parse_time_field(req.valid_to.as_deref(), "valid_to")?;
+        if let Some(to) = valid_to {
+            if to <= valid_from {
+                return Err(ApiError::validation("valid_to must be after valid_from"));
+            }
+        }
+        let source = req
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(s) = &source {
+            if s.chars().count() > 256 {
+                return Err(ApiError::validation("source is too long"));
+            }
+        }
+        if let Some(sup) = req.supersedes {
+            if !supersede_ids.insert(sup) {
+                return Err(ApiError::validation(
+                    "two memories in the batch cannot supersede the same memory",
+                ));
+            }
+        }
+        let text = match &req.text {
+            Some(t) => {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    return Err(ApiError::validation("text must not be empty"));
+                }
+                if trimmed.len() > cfg.max_inline_text_bytes {
+                    return Err(ApiError::PayloadTooLarge(format!(
+                        "text exceeds MAX_INLINE_TEXT_BYTES ({})",
+                        cfg.max_inline_text_bytes
+                    )));
+                }
+                trimmed.to_string()
+            }
+            None => return Err(ApiError::validation("text is required")),
+        };
+        texts.push(text.clone());
+        metas.push((kind, text, valid_from, valid_to, req.supersedes, source));
+    }
+
+    let dense_vecs = state.embedder.embed_batched(&texts).await.map_err(|e| {
+        state
+            .metrics
+            .inc("indexing_failures_total", &[("store", "embedder")]);
+        tracing::warn!(error = %e, "embedding failed during memory batch");
+        ApiError::IndexingUnavailable("embedding service unavailable".into())
+    })?;
+    if dense_vecs.len() != metas.len() || dense_vecs.iter().any(|v| v.len() != cfg.embedding_dim) {
+        return Err(ApiError::IndexingUnavailable(
+            "embedding response shape mismatch".into(),
+        ));
+    }
+    drop(dense_vecs);
+    let mut prepared = Vec::with_capacity(metas.len());
+    for (kind, text, valid_from, valid_to, supersedes, source) in metas {
+        prepared.push(PreparedMemory {
+            id: new_id(),
+            kind,
+            content_hash: crate::auth::sha256_bytes(text.as_bytes()),
+            text,
+            valid_from,
+            valid_to,
+            supersedes,
+            source,
+            agent_id: actor.agent.clone(),
+        });
+    }
+    Ok(prepared)
+}
+
+/// Insert prepared memories inside the caller's transaction, locking and
+/// closing superseded rows. Returns the inserted rows and closed superseded IDs.
+pub async fn insert_prepared_memories(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &AuthUser,
+    prepared: &[PreparedMemory],
+    now: OffsetDateTime,
+) -> Result<(Vec<MemoryRow>, Vec<Uuid>), ApiError> {
+    let user_id = actor.user_id.to_string();
+    let mut supersede_ids: Vec<Uuid> = prepared.iter().filter_map(|p| p.supersedes).collect();
+    supersede_ids.sort();
+    supersede_ids.dedup();
+    let old_rows: Vec<MemoryRow> = if supersede_ids.is_empty() {
+        Vec::new()
+    } else {
+        let rows: Vec<MemoryRow> = sqlx::query_as(safe_sql(format!(
+            "SELECT {MEMORY_COLS} FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL ORDER BY id FOR UPDATE"
+        )))
+        .bind(&supersede_ids)
+        .bind(&actor.tenant_id)
+        .bind(&user_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.len() != supersede_ids.len() {
+            let found: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
+            let missing: Vec<String> = supersede_ids
+                .iter()
+                .filter(|id| !found.contains(id))
+                .map(|id| id.to_string())
+                .collect();
+            return Err(ApiError::not_found(format!(
+                "memory to supersede not found: {}",
+                missing.join(", ")
+            )));
+        }
+        rows
+    };
+    let old_by_id: std::collections::HashMap<Uuid, &MemoryRow> =
+        old_rows.iter().map(|r| (r.id, r)).collect();
+
+    for p in prepared {
+        if let Some(old_id) = p.supersedes {
+            let Some(old) = old_by_id.get(&old_id) else {
+                return Err(ApiError::not_found("memory to supersede not found"));
+            };
+            if old.superseded_by.is_some() {
+                return Err(ApiError::Superseded("memory is already superseded".into()));
+            }
+            if p.valid_from <= old.valid_from {
+                return Err(ApiError::validation(
+                    "valid_from must be after the superseded memory's valid_from",
+                ));
+            }
+            if let Some(old_to) = old.valid_to {
+                if p.valid_from >= old_to {
+                    return Err(ApiError::Superseded(
+                        "memory is already expired at the new valid_from".into(),
+                    ));
+                }
+            }
+            let updated = sqlx::query(
+                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND predicate IS NULL AND superseded_by IS NULL",
+            )
+            .bind(p.valid_from)
+            .bind(p.id)
+            .bind(old.id)
+            .bind(&actor.tenant_id)
+            .bind(&user_id)
+            .execute(&mut **tx)
+            .await?;
+            if updated.rows_affected() == 0 {
+                return Err(ApiError::Superseded("memory is already superseded".into()));
+            }
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO memories
+              (id, tenant_id, user_id, agent_id, kind, text, valid_from, valid_to,
+               supersedes_id, source, content_hash, embedding_model, created_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            "#,
+        )
+        .bind(p.id)
+        .bind(&actor.tenant_id)
+        .bind(&user_id)
+        .bind(&p.agent_id)
+        .bind(&p.kind)
+        .bind(&p.text)
+        .bind(p.valid_from)
+        .bind(p.valid_to)
+        .bind(p.supersedes)
+        .bind(&p.source)
+        .bind(&p.content_hash)
+        .bind(state.embedder.model())
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let rows: Vec<MemoryRow> = prepared
+        .iter()
+        .map(|p| memory_row_from_prepared(p, actor, now))
+        .collect();
+    Ok((rows, supersede_ids))
+}
+
+async fn enqueue_memory_upsert(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    new_ids: &[Uuid],
+    old_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    let mut ids: Vec<String> = new_ids.iter().map(|id| id.to_string()).collect();
+    ids.extend(old_ids.iter().map(|id| id.to_string()));
+    outbox::enqueue_tx(
+        tx,
+        tenant_id,
+        "qdrant",
+        "memories.upsert",
+        json!({"memory_ids": ids}),
+    )
+    .await
+}
+
+/// Create a bounded batch of text memories atomically. Postgres rows, the
+/// idempotency record, and Qdrant outbox entries commit in one transaction.
+pub async fn create_memories_batch(
+    state: &AppState,
+    actor: &AuthUser,
+    reqs: &[CreateMemoryRequest],
+    idem: Option<IdempotencyMeta<'_>>,
+) -> Result<Value, ApiError> {
+    let prepared = prepare_memories(state, actor, reqs).await?;
+    let now = OffsetDateTime::now_utc();
+    let preview: Vec<MemoryRow> = prepared
+        .iter()
+        .map(|p| memory_row_from_prepared(p, actor, now))
+        .collect();
+    let items: Vec<Value> = preview.iter().map(|r| memory_batch_json(r, now)).collect();
+    let response = json!({"memories": items, "count": items.len()});
+    let new_ids: Vec<Uuid> = prepared.iter().map(|p| p.id).collect();
+
+    let mut tx = state.pool.begin().await?;
+    let (rows, old_ids) = insert_prepared_memories(state, &mut tx, actor, &prepared, now).await?;
+    enqueue_memory_upsert(&mut tx, &actor.tenant_id, &new_ids, &old_ids).await?;
+    if let Some(meta) = &idem {
+        idempotency::store_tx(&mut tx, meta, &response).await?;
+    }
+    tx.commit().await?;
+
+    for _ in &rows {
+        state.metrics.inc("memories_created_total", &[]);
+    }
+    audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.actor_email,
+        "memory.batch_create",
+        None,
+        json!({"count": rows.len(), "user_id": actor.user_id, "impersonating": actor.impersonating}),
+    )
+    .await;
+    Ok(response)
+}
+
+/// Delete a bounded batch of text memories atomically. Qdrant cleanup is
+/// enqueued in the same transaction and applied by the cleanup worker.
+pub async fn delete_memories_batch(
+    state: &AppState,
+    actor: &AuthUser,
+    ids: &[Uuid],
+    batch_id: &str,
+    idem: Option<IdempotencyMeta<'_>>,
+) -> Result<Value, ApiError> {
+    if ids.is_empty() {
+        return Err(ApiError::validation("ids must not be empty"));
+    }
+    if ids.len() > MAX_MEMORY_BATCH {
+        return Err(ApiError::validation(format!(
+            "ids must not exceed {MAX_MEMORY_BATCH} items"
+        )));
+    }
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(ApiError::validation("ids must be unique"));
+        }
+    }
+    let found: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL",
+    )
+    .bind(ids)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id.to_string())
+    .fetch_all(&state.pool)
+    .await?;
+    if found.len() != ids.len() {
+        let present: HashSet<Uuid> = found.iter().map(|(id,)| *id).collect();
+        let missing: Vec<String> = ids
+            .iter()
+            .filter(|id| !present.contains(id))
+            .map(|id| id.to_string())
+            .collect();
+        return Err(ApiError::not_found(format!(
+            "memories not found: {}",
+            missing.join(", ")
+        )));
+    }
+    let results: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| json!({"index": i, "id": id, "status": "deleted"}))
+        .collect();
+    let response = json!({
+        "results": results,
+        "batch_id": batch_id,
+        "deleted": ids.len(),
+    });
+    let mut tx = state.pool.begin().await?;
+    let res = sqlx::query(
+        "DELETE FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL",
+    )
+    .bind(ids)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() != ids.len() as u64 {
+        return Err(ApiError::Internal(
+            "concurrent memory delete affected unexpected rows".into(),
+        ));
+    }
+    cleanup::enqueue_qdrant_points_tx(&mut tx, &actor.tenant_id, ids).await?;
+    if let Some(meta) = &idem {
+        idempotency::store_tx(&mut tx, meta, &response).await?;
+    }
+    tx.commit().await?;
+
+    for _ in ids {
+        state.metrics.inc("memories_deleted_total", &[]);
+    }
+    audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.actor_email,
+        "memory.batch_delete",
+        None,
+        json!({"count": ids.len(), "user_id": actor.user_id, "impersonating": actor.impersonating}),
+    )
+    .await;
+    Ok(response)
 }
 
 pub struct ListMemoryParams {

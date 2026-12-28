@@ -54,6 +54,49 @@ fn schema_relation() -> Value {
     })
 }
 
+fn schema_memory_item() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["fact", "preference", "event", "skill", "note"]},
+            "text": {"type": "string"},
+            "valid_from": {"type": "string"},
+            "valid_to": {"type": "string"},
+            "supersedes": {"type": "string"},
+            "source": {"type": "string"}
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    })
+}
+
+fn schema_document_item() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "mime": {"type": "string"},
+            "content": {"type": "string"},
+            "chunks": {"type": "array", "items": schema_chunk()},
+            "valid_from": {"type": "string"}
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
+fn schema_version_item() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "content": {"type": "string"},
+            "chunks": {"type": "array", "items": schema_chunk()},
+            "valid_from": {"type": "string"}
+        },
+        "additionalProperties": false
+    })
+}
+
 fn schema_chunk() -> Value {
     json!({
         "type": "object",
@@ -262,6 +305,75 @@ pub fn tool_list() -> Value {
                 "additionalProperties": false
             }),
         ),
+        (
+            "remember_memories",
+            "Store a bounded batch of text memories atomically with temporal validity",
+            json!({
+                "type": "object",
+                "properties": {
+                    "memories": {
+                        "type": "array",
+                        "items": schema_memory_item(),
+                        "minItems": 1,
+                        "maxItems": 100
+                    }
+                },
+                "required": ["memories"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "forget_memories",
+            "Permanently delete one or more text memories by id",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 100
+                    }
+                },
+                "required": ["ids"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "create_documents",
+            "Create a bounded batch of versioned documents atomically from markdown or chunks",
+            json!({
+                "type": "object",
+                "properties": {
+                    "documents": {
+                        "type": "array",
+                        "items": schema_document_item(),
+                        "minItems": 1,
+                        "maxItems": 25
+                    }
+                },
+                "required": ["documents"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "add_document_versions",
+            "Add a bounded batch of versions to one document atomically with increasing valid_from",
+            json!({
+                "type": "object",
+                "properties": {
+                    "doc_id": {"type": "string"},
+                    "versions": {
+                        "type": "array",
+                        "items": schema_version_item(),
+                        "minItems": 1,
+                        "maxItems": 25
+                    }
+                },
+                "required": ["doc_id", "versions"],
+                "additionalProperties": false
+            }),
+        ),
     ];
     json!(tools
         .into_iter()
@@ -394,6 +506,31 @@ struct QueryGraphArgs {
 #[serde(deny_unknown_fields)]
 struct ForgetRelationsArgs {
     ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RememberMemoriesArgs {
+    memories: Vec<CreateMemoryRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetMemoriesArgs {
+    ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDocumentsArgs {
+    documents: Vec<CreateDocumentRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddDocumentVersionsArgs {
+    doc_id: String,
+    versions: Vec<crate::models::AddVersionRequest>,
 }
 
 async fn call_tool(
@@ -602,6 +739,47 @@ async fn call_tool(
             let deleted = relations::delete_relations(state, actor, &ids).await?;
             Ok(tool_ok(json!({"deleted": deleted, "count": deleted.len()})))
         }
+        "remember_memories" => {
+            actor.require(auth::PERM_MEMORIES_WRITE)?;
+            let a: RememberMemoriesArgs = parse_args(args)?;
+            let out = memories::create_memories_batch(state, actor, &a.memories, None).await?;
+            Ok(tool_ok(out))
+        }
+        "forget_memories" => {
+            actor.require(auth::PERM_MEMORIES_DELETE)?;
+            let a: ForgetMemoriesArgs = parse_args(args)?;
+            if a.ids.is_empty() {
+                return Err(ApiError::validation("ids must not be empty"));
+            }
+            if a.ids.len() > memories::MAX_MEMORY_BATCH {
+                return Err(ApiError::validation(format!(
+                    "ids must not exceed {} items",
+                    memories::MAX_MEMORY_BATCH
+                )));
+            }
+            let mut ids = Vec::with_capacity(a.ids.len());
+            for raw in &a.ids {
+                ids.push(parse_uuid_arg(raw, "ids")?);
+            }
+            let batch_id = Uuid::now_v7().to_string();
+            let out = memories::delete_memories_batch(state, actor, &ids, &batch_id, None).await?;
+            Ok(tool_ok(out))
+        }
+        "create_documents" => {
+            actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+            let a: CreateDocumentsArgs = parse_args(args)?;
+            let out = documents::create_documents_batch(state, actor, &a.documents, None).await?;
+            Ok(tool_ok(out))
+        }
+        "add_document_versions" => {
+            actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+            let a: AddDocumentVersionsArgs = parse_args(args)?;
+            let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
+            let out =
+                documents::add_document_versions_batch(state, actor, doc_id, &a.versions, None)
+                    .await?;
+            Ok(tool_ok(out))
+        }
         other => Err(ApiError::NotFound(format!("unknown tool: {other}"))),
     }
 }
@@ -724,6 +902,10 @@ pub async fn handle_mcp(
                 "remember_relations",
                 "query_graph",
                 "forget_relations",
+                "remember_memories",
+                "forget_memories",
+                "create_documents",
+                "add_document_versions",
             ]
             .contains(&name);
             if !known {
@@ -798,10 +980,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_has_exact_twelve_tools() {
+    fn tool_catalog_has_exact_sixteen_tools() {
         let list = tool_list();
         let arr = list.as_array().expect("tool array");
-        assert_eq!(arr.len(), 12);
+        assert_eq!(arr.len(), 16);
         let names: Vec<&str> = arr
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
@@ -820,7 +1002,11 @@ mod tests {
                 "delete_document",
                 "remember_relations",
                 "query_graph",
-                "forget_relations"
+                "forget_relations",
+                "remember_memories",
+                "forget_memories",
+                "create_documents",
+                "add_document_versions"
             ]
         );
         for t in arr {

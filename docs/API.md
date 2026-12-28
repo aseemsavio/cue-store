@@ -442,10 +442,83 @@ Response projections (all included unless `include` is supplied):
 Hard deletes the document, all versions, chunks, and external index entries. Returns
 `204`; restores/returns `503 indexing_unavailable` on external failure.
 
+### Bulk writes
+
+Bulk endpoints are synchronous, bounded, and atomic: every item is validated and embedded
+before the Postgres transaction opens; rows, outbox entries, and the idempotency record
+commit together. Search indexes converge shortly after commit via the outbox worker
+(Postgres reads are immediately consistent). Above the sync caps, use async imports.
+
+All bulk delete endpoints accept 1..100 unique IDs, return `404 not_found` if any ID is
+missing or outside the caller's tenant/user, and return:
+
+```json
+{"results":[{"index":0,"id":"uuid","status":"deleted"}],"batch_id":"uuid","deleted":1}
+```
+
+#### Memories — `POST /v1/memories/batch`
+
+Body `{"memories":[ ... ]}` (1..100 items). Each item matches `POST /v1/memories`
+(`text` required, no `triple`). Embeds all texts, commits rows and Qdrant outbox entries in
+one transaction, enforces the same supersession rules, and supports `Idempotency-Key`.
+Returns `201 {"memories":[projection...], "count": n}`.
+
+#### Documents — `POST /v1/documents/batch`
+
+Body `{"documents":[ ... ]}` (1..25 items, max 500 chunks total). Each item matches
+`POST /v1/documents` and creates version 1. Supports `Idempotency-Key`. Returns
+`201 {"documents":[document detail...], "count": n}`.
+
+#### Document versions — `POST /v1/documents/{doc_id}/versions/batch`
+
+Body `{"versions":[ ... ]}` (1..25 items, max 500 chunks total). Each item matches
+`POST /v1/documents/{doc_id}/versions`; versions apply in order and must have strictly
+increasing `valid_from` (`409 superseded` otherwise; the whole batch rolls back).
+Supports `Idempotency-Key`. Returns `201` with the document detail for the newest version.
+
+#### Deletes — `POST /v1/memories/batch-delete`, `POST /v1/documents/batch-delete`
+
+Body `{"ids":["uuid", ...]}`. Deletes rows atomically and enqueues Qdrant cleanup in the
+same transaction. Supports `Idempotency-Key`.
+
+### Async imports
+
+Large loads use resumable Postgres-backed jobs processed by background workers with
+per-item status and leases. Jobs are chunked per item, so a pod shutdown or crash resumes
+unfinished items without duplicating completed ones.
+
+#### Enqueue — `POST /v1/imports`
+
+```json
+{"kind": "memories", "memories": [ ... ]}
+```
+or
+```json
+{"kind": "documents", "documents": [ ... ]}
+```
+
+Provide exactly the array matching `kind` (1..5000 items). Requires `memories:write` for
+`memories` jobs or `documents:write` for `documents` jobs. Supports `Idempotency-Key`.
+Returns `202`:
+
+```json
+{"id":"uuid","kind":"memories","status":"queued","total":2,"processed":0,"failed":0,
+ "created_at":"...","updated_at":"..."}
+```
+
+#### Status — `GET /v1/imports/{id}`
+
+Requires the read permission for the job kind; unknown/cross-tenant IDs return `404`.
+`status` is `queued`, `running`, `completed`, or `completed_with_errors`. Returns
+processed/failed counts and up to 50 per-item `errors` (`{"index","error"}`). Created
+records are visible through the normal memory/document endpoints.
+
 ### Idempotency
 
 `POST /v1/memories`, `POST /v1/documents`, `POST /v1/documents/{doc_id}/versions`,
-`POST /v1/graph/relations`, `POST /v1/graph/relations/batch`, and
+`POST /v1/memories/batch`, `POST /v1/memories/batch-delete`, `POST /v1/documents/batch`,
+`POST /v1/documents/{doc_id}/versions/batch`, `POST /v1/documents/batch-delete`,
+`POST /v1/imports`, `POST /v1/graph/relations`, `POST /v1/graph/relations/batch`, and
 `POST /v1/graph/relations/batch-delete` honor `Idempotency-Key` (non-empty, <= 255 chars, no control characters). Keys are stored
 in Postgres for 24 hours per tenant with a SHA-256 hash of the canonical JSON body.
 Replaying the same key + body returns the stored status/body with header
@@ -458,7 +531,7 @@ Streamable HTTP JSON-RPC 2.0 endpoint. `GET /mcp` returns a public discovery sum
 
 ```json
 {"name":"cue-store","version":"...","protocol":"streamable-http","protocolVersion":"2025-03-26",
- "tools":["remember","query","get_memory","list_memories","forget_memory","create_document","add_document_version","get_document","delete_document","remember_relations","query_graph","forget_relations"],
+ "tools":["remember","query","get_memory","list_memories","forget_memory","create_document","add_document_version","get_document","delete_document","remember_relations","query_graph","forget_relations","remember_memories","forget_memories","create_documents","add_document_versions"],
  "protected_resource_metadata":"{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"}
 ```
 
@@ -486,6 +559,10 @@ Tool order and argument contracts (all reject unknown fields):
 10. `remember_relations` — `{relations:[{subject, predicate, object, valid_from?, valid_to?, supersedes?, source?}]}` (1..100, requires `memories:write`). `subject`/`object` accept a name string or `{"id"}`; returns `{"relations":[...], "count":n}`.
 11. `query_graph` — `{entity, depth?, direction?, predicate?, as_of?, limit?}` (requires `memories:read`); same semantics and response as `POST /v1/graph/traverse`.
 12. `forget_relations` — `{ids:[uuid]}` (1..100, requires `memories:delete`); returns `{"deleted":[...], "count":n}`; missing/cross-user IDs reject the whole call.
+13. `remember_memories` — `{memories:[{kind?, text, valid_from?, valid_to?, supersedes?, source?}]}` (1..100, requires `memories:write`); same semantics as `POST /v1/memories/batch`.
+14. `forget_memories` — `{ids:[uuid]}` (1..100, requires `memories:delete`); same semantics as `POST /v1/memories/batch-delete`.
+15. `create_documents` — `{documents:[{title, mime?, content?, chunks?, valid_from?}]}` (1..25, requires `documents:write`); same semantics as `POST /v1/documents/batch`.
+16. `add_document_versions` — `{doc_id, versions:[{content?, chunks?, valid_from?}]}` (1..25, requires `documents:write`); same semantics as `POST /v1/documents/{doc_id}/versions/batch`.
 
 ## Auth and OAuth routes
 

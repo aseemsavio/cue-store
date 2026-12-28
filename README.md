@@ -11,6 +11,9 @@ provider. No Redis, no ORM, no local state.
 - **Memories** (fact, preference, event, skill, note): inline text with half-open temporal
   validity `[valid_from, valid_to)`. Updating a memory creates a new row that supersedes the
   old one, preserving history.
+- **Bulk writes and imports**: bounded atomic batch create/delete for memories and
+  documents, plus resumable Postgres-backed async import jobs. Bulk writes commit
+  Postgres rows and Qdrant outbox entries together; background workers index them.
 - **Graph relations**: subject-predicate-object relations with temporal validity, exposed
   separately under `/v1/graph/*` and MCP graph tools. Entities and predicates are resolved
   implicitly; relations supersede and version like memories.
@@ -103,9 +106,10 @@ claude mcp add --transport http cue-store https://your-host/mcp
 }
 ```
 
-Tools (12): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
+Tools (16): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
 `create_document`, `add_document_version`, `get_document`, `delete_document`,
-`remember_relations`, `query_graph`, `forget_relations`.
+`remember_relations`, `query_graph`, `forget_relations`, `remember_memories`,
+`forget_memories`, `create_documents`, `add_document_versions`.
 
 MCP clients authenticate through the built-in OAuth 2.1 bridge: dynamic client
 registration, PKCE S256, a browser consent screen, EdDSA access tokens, and rotating refresh
