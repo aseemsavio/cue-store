@@ -129,8 +129,8 @@ and user (including historical memories and superseded document versions):
 }
 ```
 
-`relations` counts subject-predicate-object memories, `entities` counts distinct graph
-entity IDs referenced by those memories, and `vectors` is an exact count of Qdrant points
+`relations` counts graph relations (stored as triple memories), `entities` counts distinct
+graph entity IDs referenced by those relations, and `vectors` is an exact count of Qdrant points
 for the scope (falling back to `memories + chunks` if Qdrant is unavailable).
 
 ### Memories
@@ -147,7 +147,6 @@ optional (open-ended). `as_of` defaults to now.
 {
   "kind": "fact",
   "text": "The deploy window is Tuesday",
-  "triple": {"subject": "deploy", "predicate": "window", "object": "Tuesday"},
   "valid_from": "2026-01-01T00:00:00Z",
   "valid_to": "2027-01-01T00:00:00Z",
   "supersedes": "uuid-of-previous-memory",
@@ -155,8 +154,8 @@ optional (open-ended). `as_of` defaults to now.
 }
 ```
 
-- Provide exactly one of `text` or `triple`. A triple also stores a derived text form.
-- `text` / derived text max `MAX_INLINE_TEXT_BYTES` (`413 payload_too_large`).
+- `text` is required and must be non-empty; max `MAX_INLINE_TEXT_BYTES` (`413 payload_too_large`).
+- Subject-predicate-object relations are written through the separate Graph API below.
 - `supersedes` must be a visible memory in the same tenant/user. It is closed at the new
   memory's `valid_from` (`valid_to = valid_from`) and the new row links `supersedes_id`.
   If the previous memory was already superseded or has a conflicting validity window,
@@ -171,7 +170,6 @@ Memory detail fields:
 | `id` | UUID |
 | `kind` | Memory kind |
 | `text` | Inline/derived text |
-| `triple` | `{"subject","predicate","object","subject_id","object_id"}` or `null` |
 | `valid_from`, `valid_to` | Half-open validity bounds (`valid_to` may be `null`) |
 | `valid` | `{"from","to","as_of","is_valid"}` |
 | `supersedes_id`, `superseded_by` | Supersession links (nullable UUIDs) |
@@ -181,13 +179,12 @@ Memory detail fields:
 
 #### List — `GET /v1/memories`
 
-Query parameters: `kind`, `kinds` (comma separated), `predicate`, `entity` (entity name,
-canonical text, or UUID), `source`, `as_of`, `limit` (default 50, 1..100), `cursor`,
-`include`.
+Query parameters: `kind`, `kinds` (comma separated), `source`, `as_of`, `limit`
+(default 50, 1..100), `cursor`, `include`.
 
-- Default `include` projects `kind,text,triple,valid,superseded_by,source,created_at` plus
+- Default `include` projects `kind,text,valid,superseded_by,source,created_at` plus
   `id,valid_from,valid_to,supersedes_id`; `history` is excluded unless explicitly included.
-- Allowed `include`: `kind,text,triple,valid,superseded_by,source,created_at,history`.
+- Allowed `include`: `kind,text,valid,superseded_by,source,created_at,history`.
 - Results are valid at `as_of`, filtered by tenant/user, ordered `created_at DESC, id DESC`.
 - Cursors are opaque HMAC-signed values (`400 validation_error` if invalid/tampered).
 - Returns `200 {"memories":[...],"next_cursor":"..."|null}`.
@@ -201,8 +198,112 @@ unknown or cross-tenant IDs.
 
 #### Delete — `DELETE /v1/memories/{id}`
 
-Hard deletes the memory from Postgres, Qdrant, and Dgraph. Returns `204`. External store
+Hard deletes the text memory from Postgres and Qdrant. Returns `204`. External store
 failures roll back and return `503 indexing_unavailable`.
+
+### Graph
+
+Graph relations are stored in the same tenant/user-scoped temporal model as memories:
+resolved entities and canonical predicates are stored in Postgres (`entities`, `predicates`,
+`predicate_synonyms`) and mirrored to Dgraph. Relations are not returned by memory or query
+endpoints. Permissions reuse `memories:read`, `memories:write`, `memories:delete`.
+
+Entities are resolved by name (exact, alias, trigram >= 0.92) or created implicitly on
+relation writes. Predicates are canonicalized through synonyms and auto-created when new.
+`source` is optional (<= 256 chars), `valid_from` defaults to now, and validity is half-open
+`[valid_from, valid_to)`.
+
+#### Create relation — `POST /v1/graph/relations`
+
+```json
+{
+  "subject": "Alice",
+  "predicate": "works at",
+  "object": {"id": "uuid-of-acme"},
+  "valid_from": "2026-01-01T00:00:00Z",
+  "valid_to": null,
+  "supersedes": "uuid-of-previous-relation",
+  "source": "crm"
+}
+```
+
+`subject` and `object` accept a name string or `{"id": "uuid"}`. `supersedes` closes the
+previous relation at the new `valid_from` and returns `409 superseded` on conflicts. Supports
+`Idempotency-Key`. Returns `201`:
+
+```json
+{
+  "id": "uuid",
+  "subject": {"id": "uuid", "name": "Alice"},
+  "predicate": "WORKS_AT",
+  "object": {"id": "uuid", "name": "Acme"},
+  "valid_from": "2026-01-01T00:00:00Z",
+  "valid_to": null,
+  "valid": {"from": "...", "to": null, "as_of": "...", "is_valid": true},
+  "supersedes_id": null,
+  "superseded_by": null,
+  "source": "crm",
+  "created_at": "..."
+}
+```
+
+#### Batch create — `POST /v1/graph/relations/batch`
+
+Body `{"relations": [ ... ]}` (1..100 items). All-or-nothing: any invalid item rejects the
+batch before durable writes. Embeds derived relation text, inserts rows, mirrors Qdrant and
+Dgraph, and rolls back on index failure (`503 indexing_unavailable`). Supports
+`Idempotency-Key`. Returns `201 {"relations":[...], "count": n}`.
+
+#### List — `GET /v1/graph/relations`
+
+Query parameters: `subject_id`, `object_id`, `predicate`, `source`, `as_of`, `limit`
+(default 50, 1..100), `cursor`. Returns relations valid at `as_of`, ordered
+`created_at DESC, id DESC`: `200 {"relations":[...], "next_cursor":"..."|null}`.
+
+#### Delete — `DELETE /v1/graph/relations/{id}`
+
+Hard deletes one relation from Postgres, Qdrant, and Dgraph. Returns `204`; `404` for unknown
+or cross-tenant/user IDs; `503 indexing_unavailable` on external failure with restore.
+
+#### Batch delete — `POST /v1/graph/relations/batch-delete`
+
+Body `{"ids": ["uuid", ...]}` (1..100 unique IDs). All-or-nothing; supports
+`Idempotency-Key`. Returns `200`:
+
+```json
+{
+  "results": [{"index": 0, "id": "uuid", "status": "deleted"}],
+  "batch_id": "uuid",
+  "deleted": 1
+}
+```
+
+#### Entities — `GET /v1/graph/entities`, `GET /v1/graph/entities/{id}`
+
+List parameters: `q` (matches canonical name, display name, or aliases), `type`, `limit`
+(default 50, 1..100), `cursor`. Returns
+`{"entities":[{"id","type","canonical_name","display_name","aliases","created_at"}],"next_cursor"}`.
+Get returns the entity plus `as_of` and active `relations` for the caller (`limit` default
+50, 1..100); unknown or cross-tenant IDs return `404`.
+
+#### Traverse — `POST /v1/graph/traverse`
+
+```json
+{
+  "entity": "Alice",
+  "depth": 1,
+  "direction": "both",
+  "predicate": "WORKS_AT",
+  "as_of": "2026-06-01T00:00:00Z",
+  "limit": 50
+}
+```
+
+`entity` accepts a name string or `{"id": "uuid"}`; `depth` is 1 or 2 (default 1),
+`direction` is `out`, `in`, or `both` (default `both`), `limit` is 1..100. Traversal is
+tenant/user and validity filtered via Dgraph. Returns
+`{"entity":{"id","name"},"depth","direction","as_of","paths":[{"from","predicate","to","memory_id","kind","source","hops","direction","valid_from","valid_to"}]}`.
+Unknown entities return `404`; Dgraph failures return `503 indexing_unavailable`.
 
 ### Query — `POST /v1/query`
 
@@ -213,14 +314,12 @@ include set) additionally require `documents:read`.
 {
   "q": "deploy window",
   "filters": {
-    "entity": "deploy",
-    "predicate": "window",
     "kinds": ["fact"],
     "ids": ["uuid"],
     "source": "runbook"
   },
   "temporal": {"as_of": "2026-06-01T00:00:00Z"},
-  "include": ["memories", "triples", "paths", "chunks"],
+  "include": ["memories", "chunks"],
   "limit": 20,
   "token_budget": 800,
   "cursor": "..."
@@ -231,12 +330,11 @@ include set) additionally require `documents:read`.
 - `limit` default `20` (1..`MAX_QUERY_LIMIT`, default 100). `token_budget` default
   `DEFAULT_TOKEN_BUDGET` (800); estimate is `max(1, ceil(chars/4))`. The first ranked
   item is always included.
-- `include` defaults to all of `memories`, `triples`, `paths`, `chunks`; projections are
-  opt-in otherwise.
-- Hybrid retrieval: Qdrant dense + sparse BM25 prefetch with RRF fusion (`RRF_K=60`),
-  plus app-side lexical BM25 fused via RRF. Queries are tenant/user scoped and filter on
-  `as_of` validity. Qdrant/graph/embedding failures degrade gracefully (`"degraded":true`)
-  rather than failing the request.
+- `include` defaults to `memories` and `chunks`; projections are opt-in otherwise.
+- Hybrid retrieval over text memories and document chunks: Qdrant dense + sparse BM25
+  prefetch with RRF fusion (`RRF_K=60`), plus app-side lexical BM25 fused via RRF. Queries
+  are tenant/user scoped and filter on `as_of` validity. Qdrant/embedding failures degrade
+  gracefully (`"degraded":true`) rather than failing the request.
 - Response:
 
 ```json
@@ -250,13 +348,9 @@ include set) additionally require `documents:read`.
   "truncated": false,
   "next_cursor": "..." ,
   "memories": [
-    {"id":"...","kind":"fact","text":"...","triple":null,"valid":{"from":"...","to":null,"as_of":"...","is_valid":true},
+    {"id":"...","kind":"fact","text":"...","valid":{"from":"...","to":null,"as_of":"...","is_valid":true},
      "superseded_by":null,"source":"...","created_at":"...","valid_from":"...","valid_to":null,"supersedes_id":null,"score":0.03}
   ],
-  "triples": [
-    {"memory_id":"...","subject":"deploy","predicate":"window","object":"Tuesday","kind":"fact"}
-  ],
-  "paths": [{"..." : "Dgraph traversal paths (up to 2 hops)"}],
   "chunks": [
     {"id":"...","chunk_id":"...","document_id":"...","doc_id":"...","version_id":"...","version":1,
      "chunk_no":0,"section":null,"title":"Runbook","text":"...","valid_from":"...","valid_to":null,"score":0.02}
@@ -264,7 +358,7 @@ include set) additionally require `documents:read`.
 }
 ```
 
-`memories` is present only when included. `next_cursor` advances offset-based pagination
+`memories` and `chunks` are present only when included. `next_cursor` advances offset-based pagination
 when more candidates exist. `truncated` is true when the token budget or `limit` cut
 results off.
 
@@ -350,8 +444,9 @@ Hard deletes the document, all versions, chunks, and external index entries. Ret
 
 ### Idempotency
 
-`POST /v1/memories`, `POST /v1/documents`, and `POST /v1/documents/{doc_id}/versions`
-honor `Idempotency-Key` (non-empty, <= 255 chars, no control characters). Keys are stored
+`POST /v1/memories`, `POST /v1/documents`, `POST /v1/documents/{doc_id}/versions`,
+`POST /v1/graph/relations`, `POST /v1/graph/relations/batch`, and
+`POST /v1/graph/relations/batch-delete` honor `Idempotency-Key` (non-empty, <= 255 chars, no control characters). Keys are stored
 in Postgres for 24 hours per tenant with a SHA-256 hash of the canonical JSON body.
 Replaying the same key + body returns the stored status/body with header
 `Idempotency-Replayed: true`. Reusing a key with a different body returns
@@ -363,7 +458,7 @@ Streamable HTTP JSON-RPC 2.0 endpoint. `GET /mcp` returns a public discovery sum
 
 ```json
 {"name":"cue-store","version":"...","protocol":"streamable-http","protocolVersion":"2025-03-26",
- "tools":["remember","query","get_memory","list_memories","forget_memory","create_document","add_document_version","get_document","delete_document"],
+ "tools":["remember","query","get_memory","list_memories","forget_memory","create_document","add_document_version","get_document","delete_document","remember_relations","query_graph","forget_relations"],
  "protected_resource_metadata":"{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"}
 ```
 
@@ -379,15 +474,18 @@ calls include pretty-printed JSON text in `content[0].text` and the parsed objec
 
 Tool order and argument contracts (all reject unknown fields):
 
-1. `remember` — same fields as create memory (requires `memories:write`). Returns memory detail.
+1. `remember` — same fields as create memory (text only; requires `memories:write`). Returns memory detail.
 2. `query` — same fields as `POST /v1/query` (requires `memories:read`, plus `documents:read` if chunks included).
 3. `get_memory` — `{id, include?, as_of?}` (requires `memories:read`).
-4. `list_memories` — `{kind?, kinds?, predicate?, entity?, source?, as_of?, limit?, cursor?, include?}` (requires `memories:read`).
+4. `list_memories` — `{kind?, kinds?, source?, as_of?, limit?, cursor?, include?}` (requires `memories:read`).
 5. `forget_memory` — `{id}` (requires `memories:delete`); returns `{"deleted":true,"id":"..."}`.
 6. `create_document` — `{title, mime?, content?, chunks?, valid_from?}` (requires `documents:write`).
 7. `add_document_version` — `{doc_id, content?, chunks?, valid_from?}` (requires `documents:write`).
 8. `get_document` — `{doc_id, version?, as_of?, include?}` (requires `documents:read`).
 9. `delete_document` — `{doc_id}` (requires `documents:delete`); returns `{"deleted":true,"id":"..."}`.
+10. `remember_relations` — `{relations:[{subject, predicate, object, valid_from?, valid_to?, supersedes?, source?}]}` (1..100, requires `memories:write`). `subject`/`object` accept a name string or `{"id"}`; returns `{"relations":[...], "count":n}`.
+11. `query_graph` — `{entity, depth?, direction?, predicate?, as_of?, limit?}` (requires `memories:read`); same semantics and response as `POST /v1/graph/traverse`.
+12. `forget_relations` — `{ids:[uuid]}` (1..100, requires `memories:delete`); returns `{"deleted":[...], "count":n}`; missing/cross-user IDs reject the whole call.
 
 ## Auth and OAuth routes
 

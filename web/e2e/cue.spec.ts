@@ -39,13 +39,25 @@ test.describe('Cue Store web UI', () => {
     const memRes = await page.request.post('/v1/memories', {
       data: {
         kind: 'fact',
-        triple: { subject: 'cue', predicate: 'likes', object: marker },
+        text: marker,
         source: 'e2e',
       },
       headers: mutationHeaders,
     })
     expect(memRes.status()).toBe(201)
     const memId = (await memRes.json()).id as string
+
+    const relRes = await page.request.post('/v1/graph/relations', {
+      data: {
+        subject: 'cue',
+        predicate: 'likes',
+        object: marker,
+        source: 'e2e',
+      },
+      headers: mutationHeaders,
+    })
+    expect(relRes.status()).toBe(201)
+    const relId = (await relRes.json()).id as string
 
     const docRes = await page.request.post('/v1/documents', {
       data: {
@@ -115,6 +127,7 @@ test.describe('Cue Store web UI', () => {
     })
 
     await page.request.delete(`/v1/memories/${memId}`, { headers: mutationHeaders })
+    await page.request.delete(`/v1/graph/relations/${relId}`, { headers: mutationHeaders })
     await page.request.delete(`/v1/documents/${docId}`, { headers: mutationHeaders })
 
     await test.step('account menu signs out', async () => {

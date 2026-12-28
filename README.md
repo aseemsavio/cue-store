@@ -8,15 +8,19 @@ provider. No Redis, no ORM, no local state.
 
 ## What it stores
 
-- **Memories** (fact, preference, event, skill, note): inline text or subject-predicate-object
-  triples with half-open temporal validity `[valid_from, valid_to)`. Updating a memory creates
-  a new row that supersedes the old one, preserving history.
+- **Memories** (fact, preference, event, skill, note): inline text with half-open temporal
+  validity `[valid_from, valid_to)`. Updating a memory creates a new row that supersedes the
+  old one, preserving history.
+- **Graph relations**: subject-predicate-object relations with temporal validity, exposed
+  separately under `/v1/graph/*` and MCP graph tools. Entities and predicates are resolved
+  implicitly; relations supersede and version like memories.
 - **Documents**: versioned titles/content/chunks with temporal validity. Replacing a version
   closes the previous version and keeps every prior version queryable by version number or
   `as_of`.
 - **Hybrid retrieval**: Qdrant dense vectors (384d, `BAAI/bge-small-en-v1.5`) plus sparse BM25
-  prefetch and RRF fusion (`RRF_K=60`), combined with lexical BM25/ILIKE fallback and Dgraph
-  entity paths. Queries are tenant+user scoped and validity-filtered at `as_of`.
+  prefetch and RRF fusion (`RRF_K=60`), combined with lexical BM25/ILIKE fallback. Queries are
+  tenant+user scoped and validity-filtered at `as_of`. Graph traversal lives under
+  `/v1/graph/traverse`.
 - **Memory token budgets**: query responses default to an 800-token budget estimate
   and include HMAC-signed pagination cursors.
 
@@ -99,8 +103,9 @@ claude mcp add --transport http cue-store https://your-host/mcp
 }
 ```
 
-Tools (9): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
-`create_document`, `add_document_version`, `get_document`, `delete_document`.
+Tools (12): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
+`create_document`, `add_document_version`, `get_document`, `delete_document`,
+`remember_relations`, `query_graph`, `forget_relations`.
 
 MCP clients authenticate through the built-in OAuth 2.1 bridge: dynamic client
 registration, PKCE S256, a browser consent screen, EdDSA access tokens, and rotating refresh

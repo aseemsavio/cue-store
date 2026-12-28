@@ -17,17 +17,37 @@ use crate::error::ApiError;
 use crate::memories;
 use crate::models::{
     includes_from_vec, parse_time_field, AddVersionRequest, CreateDocumentRequest,
-    CreateMemoryRequest, QueryRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES,
+    CreateMemoryRequest, CreateRelationRequest, QueryRequest, TraverseRequest,
+    DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES,
 };
 use crate::query;
+use crate::relations;
 
-fn schema_triple() -> Value {
+fn schema_entity_ref() -> Value {
+    json!({
+        "oneOf": [
+            {"type": "string"},
+            {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn schema_relation() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "subject": {"type": "string"},
+            "subject": schema_entity_ref(),
             "predicate": {"type": "string"},
-            "object": {"type": "string"}
+            "object": schema_entity_ref(),
+            "valid_from": {"type": "string"},
+            "valid_to": {"type": "string"},
+            "supersedes": {"type": "string"},
+            "source": {"type": "string"}
         },
         "required": ["subject", "predicate", "object"],
         "additionalProperties": false
@@ -51,13 +71,12 @@ pub fn tool_list() -> Value {
     let tools = vec![
         (
             "remember",
-            "Store a memory (text or subject-predicate-object triple) with temporal validity",
+            "Store a text memory with temporal validity",
             json!({
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["fact", "preference", "event", "skill", "note"]},
                     "text": {"type": "string"},
-                    "triple": schema_triple(),
                     "valid_from": {"type": "string"},
                     "valid_to": {"type": "string"},
                     "supersedes": {"type": "string"},
@@ -76,8 +95,6 @@ pub fn tool_list() -> Value {
                     "filters": {
                         "type": "object",
                         "properties": {
-                            "entity": {"type": "string"},
-                            "predicate": {"type": "string"},
                             "kinds": {"type": "array", "items": {"type": "string"}},
                             "ids": {"type": "array", "items": {"type": "string"}},
                             "source": {"type": "string"}
@@ -89,7 +106,7 @@ pub fn tool_list() -> Value {
                         "properties": {"as_of": {"type": "string"}},
                         "additionalProperties": false
                     },
-                    "include": {"type": "array", "items": {"type": "string", "enum": ["memories", "triples", "paths", "chunks"]}},
+                    "include": {"type": "array", "items": {"type": "string", "enum": ["memories", "chunks"]}},
                     "limit": {"type": "integer", "minimum": 1},
                     "token_budget": {"type": "integer", "minimum": 1},
                     "cursor": {"type": "string"}
@@ -113,14 +130,12 @@ pub fn tool_list() -> Value {
         ),
         (
             "list_memories",
-            "List memories filtered by kind, predicate, entity or source with HMAC cursors",
+            "List text memories filtered by kind or source with HMAC cursors",
             json!({
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string"},
                     "kinds": {"type": "array", "items": {"type": "string"}},
-                    "predicate": {"type": "string"},
-                    "entity": {"type": "string"},
                     "source": {"type": "string"},
                     "as_of": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -196,6 +211,57 @@ pub fn tool_list() -> Value {
                 "additionalProperties": false
             }),
         ),
+        (
+            "remember_relations",
+            "Store one or more subject-predicate-object relations with temporal validity; resolves or creates entities by name",
+            json!({
+                "type": "object",
+                "properties": {
+                    "relations": {
+                        "type": "array",
+                        "items": schema_relation(),
+                        "minItems": 1,
+                        "maxItems": 100
+                    }
+                },
+                "required": ["relations"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "query_graph",
+            "Query relations around an entity via 1-2 hop traversal with direction, predicate and as-of filters",
+            json!({
+                "type": "object",
+                "properties": {
+                    "entity": schema_entity_ref(),
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 2},
+                    "direction": {"type": "string", "enum": ["out", "in", "both"]},
+                    "predicate": {"type": "string"},
+                    "as_of": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                },
+                "required": ["entity"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "forget_relations",
+            "Permanently delete one or more relations by id",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 100
+                    }
+                },
+                "required": ["ids"],
+                "additionalProperties": false
+            }),
+        ),
     ];
     json!(tools
         .into_iter()
@@ -255,10 +321,6 @@ struct ListMemoriesArgs {
     #[serde(default)]
     kinds: Option<Vec<String>>,
     #[serde(default)]
-    predicate: Option<String>,
-    #[serde(default)]
-    entity: Option<String>,
-    #[serde(default)]
     source: Option<String>,
     #[serde(default)]
     as_of: Option<String>,
@@ -304,6 +366,34 @@ struct GetDocumentArgs {
 #[serde(deny_unknown_fields)]
 struct DocIdArgs {
     doc_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RememberRelationsArgs {
+    relations: Vec<CreateRelationRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryGraphArgs {
+    entity: crate::models::EntityRef,
+    #[serde(default)]
+    depth: Option<usize>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    predicate: Option<String>,
+    #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetRelationsArgs {
+    ids: Vec<String>,
 }
 
 async fn call_tool(
@@ -359,12 +449,6 @@ async fn call_tool(
             }
             if let Some(ks) = a.kinds {
                 params.insert("kinds".into(), ks.join(","));
-            }
-            if let Some(p) = a.predicate {
-                params.insert("predicate".into(), p);
-            }
-            if let Some(e) = a.entity {
-                params.insert("entity".into(), e);
             }
             if let Some(s) = a.source {
                 params.insert("source".into(), s);
@@ -473,6 +557,50 @@ async fn call_tool(
             let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
             documents::delete_document(state, actor, doc_id).await?;
             Ok(tool_ok(json!({"deleted": true, "id": doc_id})))
+        }
+        "remember_relations" => {
+            actor.require(auth::PERM_MEMORIES_WRITE)?;
+            let a: RememberRelationsArgs = parse_args(args)?;
+            let rows = relations::create_relations(state, actor, &a.relations).await?;
+            let now = OffsetDateTime::now_utc();
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|r| relations::relation_json(r, now))
+                .collect();
+            Ok(tool_ok(json!({"relations": items, "count": items.len()})))
+        }
+        "query_graph" => {
+            actor.require(auth::PERM_MEMORIES_READ)?;
+            let a: QueryGraphArgs = parse_args(args)?;
+            let req = TraverseRequest {
+                entity: a.entity,
+                depth: a.depth,
+                direction: a.direction,
+                predicate: a.predicate,
+                as_of: a.as_of,
+                limit: a.limit,
+            };
+            let out = relations::traverse_relations(state, actor, &req).await?;
+            Ok(tool_ok(out))
+        }
+        "forget_relations" => {
+            actor.require(auth::PERM_MEMORIES_DELETE)?;
+            let a: ForgetRelationsArgs = parse_args(args)?;
+            if a.ids.is_empty() {
+                return Err(ApiError::validation("ids must not be empty"));
+            }
+            if a.ids.len() > relations::MAX_RELATION_BATCH {
+                return Err(ApiError::validation(format!(
+                    "ids must not exceed {} items",
+                    relations::MAX_RELATION_BATCH
+                )));
+            }
+            let mut ids = Vec::with_capacity(a.ids.len());
+            for raw in &a.ids {
+                ids.push(parse_uuid_arg(raw, "ids")?);
+            }
+            let deleted = relations::delete_relations(state, actor, &ids).await?;
+            Ok(tool_ok(json!({"deleted": deleted, "count": deleted.len()})))
         }
         other => Err(ApiError::NotFound(format!("unknown tool: {other}"))),
     }
@@ -593,6 +721,9 @@ pub async fn handle_mcp(
                 "add_document_version",
                 "get_document",
                 "delete_document",
+                "remember_relations",
+                "query_graph",
+                "forget_relations",
             ]
             .contains(&name);
             if !known {
@@ -667,10 +798,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_has_exact_nine_tools() {
+    fn tool_catalog_has_exact_twelve_tools() {
         let list = tool_list();
         let arr = list.as_array().expect("tool array");
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 12);
         let names: Vec<&str> = arr
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
@@ -686,7 +817,10 @@ mod tests {
                 "create_document",
                 "add_document_version",
                 "get_document",
-                "delete_document"
+                "delete_document",
+                "remember_relations",
+                "query_graph",
+                "forget_relations"
             ]
         );
         for t in arr {

@@ -4,11 +4,10 @@ use uuid::Uuid;
 use crate::error::ApiError;
 
 pub const MEMORY_KINDS: &[&str] = &["fact", "preference", "event", "skill", "note"];
-pub const QUERY_INCLUDES: &[&str] = &["memories", "triples", "paths", "chunks"];
+pub const QUERY_INCLUDES: &[&str] = &["memories", "chunks"];
 pub const MEMORY_GET_INCLUDES: &[&str] = &[
     "kind",
     "text",
-    "triple",
     "valid",
     "superseded_by",
     "source",
@@ -29,29 +28,66 @@ pub const DOCUMENT_GET_INCLUDES: &[&str] = &[
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TripleInput {
-    pub subject: String,
-    pub predicate: String,
-    pub object: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateMemoryRequest {
     pub kind: Option<String>,
     pub text: Option<String>,
-    pub triple: Option<TripleInput>,
     pub valid_from: Option<String>,
     pub valid_to: Option<String>,
     pub supersedes: Option<Uuid>,
     pub source: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRelationRequest {
+    pub subject: EntityRef,
+    pub predicate: String,
+    pub object: EntityRef,
+    pub valid_from: Option<String>,
+    pub valid_to: Option<String>,
+    pub supersedes: Option<Uuid>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EntityRef {
+    ById(EntityIdRef),
+    ByName(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityIdRef {
+    pub id: Uuid,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRelationsBatchRequest {
+    pub relations: Vec<CreateRelationRequest>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchDeleteRelationsRequest {
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraverseRequest {
+    pub entity: EntityRef,
+    pub depth: Option<usize>,
+    pub direction: Option<String>,
+    pub predicate: Option<String>,
+    pub as_of: Option<String>,
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FiltersInput {
-    pub entity: Option<String>,
-    pub predicate: Option<String>,
     pub kinds: Option<Vec<String>>,
     pub ids: Option<Vec<Uuid>>,
     pub source: Option<String>,

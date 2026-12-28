@@ -23,12 +23,13 @@ mod normalize;
 mod oauth;
 mod observability;
 mod query;
+mod relations;
 mod vectors;
 mod webauth;
 
 use axum::http::{header, HeaderValue};
 use axum::middleware::{self, Next};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +88,26 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/documents/{doc_id}/versions",
             post(api::add_document_version_handler),
-        );
+        )
+        .route(
+            "/graph/relations",
+            get(api::list_relations_handler).post(api::create_relation_handler),
+        )
+        .route(
+            "/graph/relations/batch",
+            post(api::create_relations_batch_handler),
+        )
+        .route(
+            "/graph/relations/batch-delete",
+            post(api::batch_delete_relations_handler),
+        )
+        .route(
+            "/graph/relations/{id}",
+            delete(api::delete_relation_handler),
+        )
+        .route("/graph/entities", get(api::list_entities_handler))
+        .route("/graph/entities/{id}", get(api::get_entity_handler))
+        .route("/graph/traverse", post(api::traverse_handler));
 
     let auth_routes = Router::new()
         .route("/login", get(webauth::login))

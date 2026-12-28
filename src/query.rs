@@ -8,9 +8,7 @@ use crate::auth::{AppState, AuthUser};
 use crate::cursor;
 use crate::db::safe_sql;
 use crate::embed::{sparse_bm25, tokenize};
-use crate::entity;
 use crate::error::ApiError;
-use crate::graph;
 use crate::ids::rfc3339;
 use crate::memories::{self, MemoryRow};
 use crate::models::{
@@ -21,7 +19,6 @@ use crate::vectors::{self, scope_filter};
 pub const QUERY_MEMORY_FIELDS: &[&str] = &[
     "kind",
     "text",
-    "triple",
     "valid",
     "superseded_by",
     "source",
@@ -51,9 +48,6 @@ pub struct ChunkHit {
 #[derive(Debug, Clone)]
 struct PreparedFilters {
     kinds: Option<Vec<String>>,
-    predicate: Option<String>,
-    entity_id: Option<Uuid>,
-    entity_not_found: bool,
     source: Option<String>,
     ids: Option<Vec<Uuid>>,
     memory_only: bool,
@@ -63,16 +57,6 @@ impl PreparedFilters {
     fn matches_memory(&self, row: &MemoryRow) -> bool {
         if let Some(kinds) = &self.kinds {
             if !kinds.iter().any(|k| k == &row.kind) {
-                return false;
-            }
-        }
-        if let Some(pred) = &self.predicate {
-            if row.predicate.as_deref() != Some(pred.as_str()) {
-                return false;
-            }
-        }
-        if let Some(eid) = self.entity_id {
-            if row.subject_id != Some(eid) && row.object_id != Some(eid) {
                 return false;
             }
         }
@@ -114,17 +98,11 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-async fn prepare_filters(
-    state: &AppState,
-    filters: Option<&FiltersInput>,
-) -> Result<PreparedFilters, ApiError> {
+fn prepare_filters(filters: Option<&FiltersInput>) -> Result<PreparedFilters, ApiError> {
     let f = match filters {
         None => {
             return Ok(PreparedFilters {
                 kinds: None,
-                predicate: None,
-                entity_id: None,
-                entity_not_found: false,
                 source: None,
                 ids: None,
                 memory_only: false,
@@ -151,67 +129,19 @@ async fn prepare_filters(
             Some(out)
         }
     };
-    let predicate = match &f.predicate {
-        None => None,
-        Some(p) if p.trim().is_empty() => None,
-        Some(p) => Some(entity::canonical_predicate_read(&state.pool, p).await?),
-    };
-    let entity_not_found = false;
-    // Entity filters are resolved with tenant scope in prepare_filters_scoped.
-    let entity_id = None;
     let source = f
         .source
         .as_deref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let ids = f.ids.clone();
-    let memory_only =
-        kinds.is_some() || predicate.is_some() || f.entity.is_some() || source.is_some();
+    let memory_only = kinds.is_some() || source.is_some();
     Ok(PreparedFilters {
         kinds,
-        predicate,
-        entity_id,
-        entity_not_found,
         source,
         ids,
         memory_only,
     })
-}
-
-async fn prepare_filters_scoped(
-    state: &AppState,
-    tenant_id: &str,
-    filters: Option<&FiltersInput>,
-) -> Result<PreparedFilters, ApiError> {
-    let mut p = prepare_filters(state, filters).await?;
-    if let Some(f) = filters {
-        if let Some(raw) = &f.entity {
-            let raw = raw.trim();
-            if !raw.is_empty() {
-                if let Ok(u) = Uuid::parse_str(raw) {
-                    let row: Option<Uuid> =
-                        sqlx::query_scalar("SELECT id FROM entities WHERE id=$1 AND tenant_id=$2")
-                            .bind(u)
-                            .bind(tenant_id)
-                            .fetch_optional(&state.pool)
-                            .await?;
-                    if let Some(id) = row {
-                        p.entity_id = Some(id);
-                    } else {
-                        p.entity_not_found = true;
-                    }
-                } else {
-                    match entity::resolve_entity(&state.pool, tenant_id, raw, false).await? {
-                        Some(e) => p.entity_id = Some(e.id),
-                        None => {
-                            p.entity_not_found = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(p)
 }
 
 async fn qdrant_filter(
@@ -226,19 +156,6 @@ async fn qdrant_filter(
     }
     if let Some(kinds) = &pf.kinds {
         extra.push(json!({"key": "memory_kind", "match": {"any": kinds}}));
-    }
-    if let Some(pred) = &pf.predicate {
-        extra.push(json!({"key": "predicate", "match": {"value": pred}}));
-    }
-    if let Some(eid) = pf.entity_id {
-        let e = eid.to_string();
-        extra.push(json!({
-            "should": [
-                {"key": "subject_id", "match": {"value": e}},
-                {"key": "object_id", "match": {"value": e}}
-            ],
-            "min_should": {"conditions": [], "min_count": 1}
-        }));
     }
     if let Some(src) = &pf.source {
         extra.push(json!({"key": "source", "match": {"value": src}}));
@@ -261,7 +178,7 @@ async fn memories_by_ids(
         return Ok(out);
     }
     let rows: Vec<MemoryRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {} FROM memories WHERE tenant_id=$1 AND user_id=$2 AND id = ANY($3) AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4)",
+        "SELECT {} FROM memories WHERE tenant_id=$1 AND user_id=$2 AND predicate IS NULL AND id = ANY($3) AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4)",
         memories::MEMORY_COLS
     )))
     .bind(&actor.tenant_id)
@@ -319,17 +236,6 @@ fn push_memory_filters(qb: &mut QueryBuilder<sqlx::Postgres>, alias: &str, pf: &
         qb.push_bind(kinds.clone());
         qb.push(")");
     }
-    if let Some(pred) = &pf.predicate {
-        qb.push(format!(" AND {alias}.predicate = "));
-        qb.push_bind(pred.clone());
-    }
-    if let Some(eid) = pf.entity_id {
-        qb.push(format!(" AND ({alias}.subject_id = "));
-        qb.push_bind(eid);
-        qb.push(format!(" OR {alias}.object_id = "));
-        qb.push_bind(eid);
-        qb.push(")");
-    }
     if let Some(src) = &pf.source {
         qb.push(format!(" AND {alias}.source = "));
         qb.push_bind(src.clone());
@@ -350,9 +256,6 @@ async fn lexical_memories(
     pf: &PreparedFilters,
     q: &str,
 ) -> Result<Vec<MemoryRow>, ApiError> {
-    if pf.entity_not_found {
-        return Ok(Vec::new());
-    }
     let tokens: Vec<String> = tokenize(q).into_iter().filter(|t| !t.is_empty()).collect();
     let mut qb = QueryBuilder::<sqlx::Postgres>::new(format!(
         "SELECT {} FROM memories m WHERE m.tenant_id = ",
@@ -365,6 +268,7 @@ async fn lexical_memories(
     qb.push_bind(actor.tenant_id.clone());
     qb.push(" AND m.user_id = ");
     qb.push_bind(actor.user_id.to_string());
+    qb.push(" AND m.predicate IS NULL");
     qb.push(" AND m.valid_from <= ");
     qb.push_bind(as_of);
     qb.push(" AND (m.valid_to IS NULL OR m.valid_to > ");
@@ -396,7 +300,7 @@ async fn lexical_chunks(
     pf: &PreparedFilters,
     q: &str,
 ) -> Result<Vec<ChunkHit>, ApiError> {
-    if pf.memory_only || pf.entity_not_found {
+    if pf.memory_only {
         return Ok(Vec::new());
     }
     let tokens: Vec<String> = tokenize(q).into_iter().filter(|t| !t.is_empty()).collect();
@@ -544,12 +448,10 @@ pub async fn run_query(
     .unwrap_or_else(OffsetDateTime::now_utc);
     let include = includes_from_vec(req.include.as_ref(), QUERY_INCLUDES)?;
     let include_memories = include.iter().any(|x| x == "memories");
-    let include_triples = include.iter().any(|x| x == "triples");
-    let include_paths = include.iter().any(|x| x == "paths");
     let include_chunks = include.iter().any(|x| x == "chunks");
     let offset = cursor::offset_from_cursor(&cfg.cursor_hmac_secret, req.cursor.as_deref())?;
 
-    let pf = prepare_filters_scoped(state, &actor.tenant_id, req.filters.as_ref()).await?;
+    let pf = prepare_filters(req.filters.as_ref())?;
     let q = req.q.as_deref().map(str::trim).unwrap_or("").to_string();
     let request_limit = (limit * 4).clamp(40, 200);
 
@@ -559,9 +461,7 @@ pub async fn run_query(
     let mut mem_map: HashMap<Uuid, MemoryRow> = HashMap::new();
     let mut chunk_map: HashMap<Uuid, ChunkHit> = HashMap::new();
 
-    if pf.entity_not_found {
-        // Filter references a non-existent entity: empty result set.
-    } else if q.is_empty() {
+    if q.is_empty() {
         // Browse mode: deterministic recency-first lists, no external calls.
         let mems = lexical_memories(state, actor, as_of, &pf, "").await?;
         let chunks = lexical_chunks(state, actor, as_of, &pf, "").await?;
@@ -703,7 +603,7 @@ pub async fn run_query(
             continue;
         };
         let eligible = match kind {
-            ItemKind::Memory => include_memories || include_triples || include_paths,
+            ItemKind::Memory => include_memories,
             ItemKind::Chunk => include_chunks,
         };
         if !eligible {
@@ -745,9 +645,6 @@ pub async fn run_query(
 
     let mut memory_items: Vec<Value> = Vec::new();
     let mut chunk_items: Vec<Value> = Vec::new();
-    let mut triples: Vec<Value> = Vec::new();
-    let mut seed_entities: Vec<Uuid> = Vec::new();
-    let mut seen_entities: HashSet<Uuid> = HashSet::new();
     let include_fields: Vec<String> = QUERY_MEMORY_FIELDS.iter().map(|s| s.to_string()).collect();
 
     for (id, kind) in &chosen_items {
@@ -755,20 +652,6 @@ pub async fn run_query(
             ItemKind::Memory => {
                 let Some(row) = mem_map.get(id) else { continue };
                 let score = score_map.get(id).copied().unwrap_or(0.0);
-                if let Some(t) = row.triple_json() {
-                    triples.push(json!({
-                        "memory_id": row.id,
-                        "subject": t["subject"],
-                        "predicate": t["predicate"],
-                        "object": t["object"],
-                        "kind": row.kind,
-                    }));
-                }
-                for e in [row.subject_id, row.object_id].into_iter().flatten() {
-                    if seen_entities.insert(e) {
-                        seed_entities.push(e);
-                    }
-                }
                 if include_memories {
                     let mut v = memories::memory_projection(row, &include_fields, as_of, false);
                     if let Some(o) = v.as_object_mut() {
@@ -802,33 +685,6 @@ pub async fn run_query(
         }
     }
 
-    let mut paths_json: Vec<Value> = Vec::new();
-    if include_paths && !seed_entities.is_empty() {
-        seed_entities.truncate(8);
-        match graph::traverse(
-            state,
-            &actor.tenant_id,
-            &actor.user_id.to_string(),
-            &seed_entities,
-            as_of,
-            2,
-            25,
-        )
-        .await
-        {
-            Ok(paths) => {
-                paths_json = paths
-                    .into_iter()
-                    .filter_map(|p| serde_json::to_value(p).ok())
-                    .collect();
-            }
-            Err(e) => {
-                degraded = true;
-                tracing::warn!(error = %e, "traversal failed; returning results without paths");
-            }
-        }
-    }
-
     let mut resp = serde_json::Map::new();
     resp.insert("query".into(), json!(req.q));
     resp.insert("as_of".into(), json!(rfc3339(as_of)));
@@ -840,12 +696,6 @@ pub async fn run_query(
     resp.insert("next_cursor".into(), json!(next_cursor));
     if include_memories {
         resp.insert("memories".into(), json!(memory_items));
-    }
-    if include_triples {
-        resp.insert("triples".into(), json!(triples));
-    }
-    if include_paths {
-        resp.insert("paths".into(), json!(paths_json));
     }
     if include_chunks {
         resp.insert("chunks".into(), json!(chunk_items));

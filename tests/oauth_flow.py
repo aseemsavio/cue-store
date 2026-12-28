@@ -243,7 +243,7 @@ check(claims.get("client_id") == client_id and claims.get("email") == "dev@local
 st, _, body = req("/oauth/token", form, {**FORM, "Authorization": "Basic " + basic})
 check(st == 400 and jbody(body).get("error") == "invalid_grant", "authorization code single-use")
 
-# 8. Bridge token authenticates /mcp and the 9 tools work
+# 8. Bridge token authenticates /mcp and the 12 tools work
 st, _, body = req(
     "/mcp",
     {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -255,6 +255,7 @@ names = [t["name"] for t in tools.get("result", {}).get("tools", [])]
 check(names == [
     "remember", "query", "get_memory", "list_memories", "forget_memory",
     "create_document", "add_document_version", "get_document", "delete_document",
+    "remember_relations", "query_graph", "forget_relations",
 ], "MCP tool names and order")
 
 st, _, body = req(

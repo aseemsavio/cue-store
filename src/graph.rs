@@ -186,12 +186,10 @@ pub async fn upsert_memory(state: &AppState, input: &MemoryGraphInput<'_>) -> Re
 
 async fn uid_for(
     state: &AppState,
-    kind: &str,
     id_field: &str,
     tenant_id: &str,
     id: &str,
 ) -> Result<Option<String>, ApiError> {
-    let _ = kind;
     let query = format!(
         "query {{\n  q(func: eq({}, {})) @filter(eq(tenant_id, {})) {{ uid }}\n}}",
         id_field,
@@ -215,15 +213,7 @@ pub async fn delete_memory(
     tenant_id: &str,
     memory_id: Uuid,
 ) -> Result<(), ApiError> {
-    let Some(uid) = uid_for(
-        state,
-        "memory",
-        "memory_id",
-        tenant_id,
-        &memory_id.to_string(),
-    )
-    .await?
-    else {
+    let Some(uid) = uid_for(state, "memory_id", tenant_id, &memory_id.to_string()).await? else {
         return Ok(());
     };
     let deletion = json!([{
@@ -254,15 +244,7 @@ pub async fn delete_entity(
     tenant_id: &str,
     entity_id: Uuid,
 ) -> Result<(), ApiError> {
-    let Some(uid) = uid_for(
-        state,
-        "entity",
-        "entity_id",
-        tenant_id,
-        &entity_id.to_string(),
-    )
-    .await?
-    else {
+    let Some(uid) = uid_for(state, "entity_id", tenant_id, &entity_id.to_string()).await? else {
         return Ok(());
     };
     let deletion = json!([{
@@ -298,6 +280,7 @@ pub struct TraversalPath {
     pub kind: Option<String>,
     pub source: Option<String>,
     pub hops: usize,
+    pub direction: String,
     pub valid_from: String,
     pub valid_to: Option<String>,
 }
@@ -363,7 +346,9 @@ fn memory_valid_at(m: &MemoryNode, user_id: &str, tenant_as_of: time::OffsetDate
 }
 
 /// 1-hop and 2-hop traversal starting from entities, filtered to tenant, user
-/// and temporal validity at `as_of` (`valid_from <= as_of < valid_to`).
+/// and temporal validity at `as_of` (`valid_from <= as_of < valid_to`). Optional
+/// predicate and direction filters apply to each traversed edge.
+#[allow(clippy::too_many_arguments)]
 pub async fn traverse(
     state: &AppState,
     tenant_id: &str,
@@ -372,6 +357,8 @@ pub async fn traverse(
     as_of: time::OffsetDateTime,
     max_hops: usize,
     limit: usize,
+    predicate: Option<&str>,
+    direction: &str,
 ) -> Result<Vec<TraversalPath>, ApiError> {
     if starts.is_empty() || max_hops == 0 || limit == 0 {
         return Ok(Vec::new());
@@ -443,6 +430,11 @@ pub async fn traverse(
                 let Some(pred) = m.predicate.clone() else {
                     continue;
                 };
+                if let Some(want) = predicate {
+                    if pred != want {
+                        continue;
+                    }
+                }
                 let sub = match &m.subject {
                     Some(s) => s.clone(),
                     None => continue,
@@ -453,22 +445,22 @@ pub async fn traverse(
                 };
                 let sub_id = sub.entity_id.clone().unwrap_or_default();
                 let obj_id = obj.entity_id.clone().unwrap_or_default();
-                let (other_id, other_name, direction_ok) = if sub_id == *fid {
+                let (other_id, other_name, edge_direction) = if sub_id == *fid {
                     (
                         obj_id.clone(),
                         obj.name.clone().unwrap_or_else(|| obj_id.clone()),
-                        true,
+                        "out",
                     )
                 } else if obj_id == *fid {
                     (
                         sub_id.clone(),
                         sub.name.clone().unwrap_or_else(|| sub_id.clone()),
-                        true,
+                        "in",
                     )
                 } else {
-                    (String::new(), String::new(), false)
+                    (String::new(), String::new(), "")
                 };
-                if !direction_ok || other_id.is_empty() {
+                if other_id.is_empty() || (direction != "both" && edge_direction != direction) {
                     continue;
                 }
                 if paths.len() >= limit {
@@ -492,6 +484,7 @@ pub async fn traverse(
                     kind: m.memory_kind.clone(),
                     source: m.source.clone(),
                     hops: hop,
+                    direction: edge_direction.to_string(),
                     valid_from: m.valid_from.clone().unwrap_or_default(),
                     valid_to: m.valid_to.clone(),
                 });

@@ -6,11 +6,9 @@ use crate::auth::{audit, AppState, AuthUser};
 use crate::cleanup;
 use crate::db::safe_sql;
 use crate::embed::sparse_bm25;
-use crate::entity::{canonical_predicate, derive_triple_text, resolve_entity};
 use crate::error::ApiError;
-use crate::graph::{self, MemoryGraphInput};
 use crate::ids::{new_id, rfc3339};
-use crate::models::{parse_time_field, CreateMemoryRequest, MEMORY_GET_INCLUDES, MEMORY_KINDS};
+use crate::models::{parse_time_field, CreateMemoryRequest, MEMORY_KINDS};
 use crate::vectors::{self, PointInput, FAR_FUTURE_TS};
 
 pub const MEMORY_COLS: &str = "id, tenant_id, user_id, kind, text, subject_id, predicate, object_id, subject_label, object_label, valid_from, valid_to, created_at, supersedes_id, superseded_by, source";
@@ -38,18 +36,6 @@ pub struct MemoryRow {
 impl MemoryRow {
     pub fn is_valid_at(&self, at: OffsetDateTime) -> bool {
         self.valid_from <= at && self.valid_to.map(|t| at < t).unwrap_or(true)
-    }
-    pub fn triple_json(&self) -> Option<Value> {
-        match (&self.subject_label, &self.predicate, &self.object_label) {
-            (Some(s), Some(p), Some(o)) => Some(json!({
-                "subject": s,
-                "predicate": p,
-                "object": o,
-                "subject_id": self.subject_id,
-                "object_id": self.object_id,
-            })),
-            _ => None,
-        }
     }
 }
 
@@ -82,9 +68,6 @@ pub fn memory_projection(
     if inc("text") {
         obj.insert("text".into(), json!(row.text));
     }
-    if inc("triple") {
-        obj.insert("triple".into(), row.triple_json().unwrap_or(Value::Null));
-    }
     if inc("valid") {
         obj.insert(
             "valid".into(),
@@ -112,9 +95,6 @@ pub fn memory_projection(
 }
 
 pub async fn history_for(state: &AppState, row: &MemoryRow) -> Vec<Value> {
-    let sql = format!(
-        "SELECT {MEMORY_COLS} FROM memories WHERE tenant_id=$1 AND user_id=$2 AND (id=$3 OR id=$4) LIMIT 2"
-    );
     let mut items: Vec<Value> = Vec::new();
     // Walk backwards through supersedes_id.
     let mut cur = row.clone();
@@ -128,7 +108,7 @@ pub async fn history_for(state: &AppState, row: &MemoryRow) -> Vec<Value> {
             break;
         }
         match sqlx::query_as::<_, MemoryRow>(safe_sql(format!(
-            "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3"
+            "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL"
         )))
         .bind(prev_id)
         .bind(&row.tenant_id)
@@ -160,7 +140,7 @@ pub async fn history_for(state: &AppState, row: &MemoryRow) -> Vec<Value> {
             break;
         };
         match sqlx::query_as::<_, MemoryRow>(safe_sql(format!(
-            "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3"
+            "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL"
         )))
         .bind(next_id)
         .bind(&row.tenant_id)
@@ -172,7 +152,6 @@ pub async fn history_for(state: &AppState, row: &MemoryRow) -> Vec<Value> {
             _ => break,
         }
     }
-    let _ = sql;
     items
 }
 
@@ -279,50 +258,21 @@ pub async fn create_memory(
         }
     }
 
-    if req.text.is_some() == req.triple.is_some() {
-        return Err(ApiError::validation(
-            "provide exactly one of text or triple",
-        ));
-    }
-
-    let mut resolved: Option<(
-        crate::entity::ResolvedEntity,
-        String,
-        crate::entity::ResolvedEntity,
-    )> = None;
-    let text = if let Some(t) = &req.text {
-        let trimmed = t.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::validation("text must not be empty"));
+    let text = match &req.text {
+        Some(t) => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::validation("text must not be empty"));
+            }
+            if trimmed.len() > cfg.max_inline_text_bytes {
+                return Err(ApiError::PayloadTooLarge(format!(
+                    "text exceeds MAX_INLINE_TEXT_BYTES ({})",
+                    cfg.max_inline_text_bytes
+                )));
+            }
+            trimmed.to_string()
         }
-        if trimmed.len() > cfg.max_inline_text_bytes {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "text exceeds MAX_INLINE_TEXT_BYTES ({})",
-                cfg.max_inline_text_bytes
-            )));
-        }
-        trimmed.to_string()
-    } else {
-        let triple = match &req.triple {
-            Some(t) => t,
-            None => return Err(ApiError::validation("triple is required")),
-        };
-        let pred = canonical_predicate(&state.pool, &triple.predicate).await?;
-        let subj = resolve_entity(&state.pool, &actor.tenant_id, &triple.subject, true)
-            .await?
-            .ok_or_else(|| ApiError::validation("subject is required"))?;
-        let obj = resolve_entity(&state.pool, &actor.tenant_id, &triple.object, true)
-            .await?
-            .ok_or_else(|| ApiError::validation("object is required"))?;
-        let derived = derive_triple_text(&subj.display_name, &pred, &obj.display_name);
-        if derived.len() > cfg.max_inline_text_bytes {
-            return Err(ApiError::PayloadTooLarge(format!(
-                "derived text exceeds MAX_INLINE_TEXT_BYTES ({})",
-                cfg.max_inline_text_bytes
-            )));
-        }
-        resolved = Some((subj, pred, obj));
-        derived
+        None => return Err(ApiError::validation("text is required")),
     };
 
     // Embedding failure aborts writes with 503 before durable memory state.
@@ -349,7 +299,7 @@ pub async fn create_memory(
 
     let old_row: Option<MemoryRow> = if let Some(sup_id) = req.supersedes {
         let old: Option<MemoryRow> = sqlx::query_as(safe_sql(format!(
-            "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 FOR UPDATE"
+            "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL FOR UPDATE"
         )))
         .bind(sup_id)
         .bind(&actor.tenant_id)
@@ -385,7 +335,7 @@ pub async fn create_memory(
         let mut tx = state.pool.begin().await?;
         if let Some(old) = &old_row {
             let updated = sqlx::query(
-                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND superseded_by IS NULL",
+                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND predicate IS NULL AND superseded_by IS NULL",
             )
             .bind(valid_from)
             .bind(id)
@@ -401,10 +351,9 @@ pub async fn create_memory(
         sqlx::query(
             r#"
             INSERT INTO memories
-              (id, tenant_id, user_id, agent_id, kind, text, subject_id, predicate, object_id,
-               subject_label, object_label, valid_from, valid_to, supersedes_id, source,
-               content_hash, embedding_model)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+              (id, tenant_id, user_id, agent_id, kind, text, valid_from, valid_to,
+               supersedes_id, source, content_hash, embedding_model)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
             "#,
         )
         .bind(id)
@@ -413,11 +362,6 @@ pub async fn create_memory(
         .bind(&agent_id)
         .bind(&kind)
         .bind(&text)
-        .bind(resolved.as_ref().map(|r| r.0.id))
-        .bind(resolved.as_ref().map(|r| r.1.clone()))
-        .bind(resolved.as_ref().map(|r| r.2.id))
-        .bind(resolved.as_ref().map(|r| r.0.display_name.clone()))
-        .bind(resolved.as_ref().map(|r| r.2.display_name.clone()))
         .bind(valid_from)
         .bind(valid_to)
         .bind(req.supersedes)
@@ -433,11 +377,11 @@ pub async fn create_memory(
             user_id: actor.user_id.to_string(),
             kind: kind.clone(),
             text: text.clone(),
-            subject_id: resolved.as_ref().map(|r| r.0.id),
-            predicate: resolved.as_ref().map(|r| r.1.clone()),
-            object_id: resolved.as_ref().map(|r| r.2.id),
-            subject_label: resolved.as_ref().map(|r| r.0.display_name.clone()),
-            object_label: resolved.as_ref().map(|r| r.2.display_name.clone()),
+            subject_id: None,
+            predicate: None,
+            object_id: None,
+            subject_label: None,
+            object_label: None,
             valid_from,
             valid_to,
             created_at: OffsetDateTime::now_utc(),
@@ -468,45 +412,6 @@ pub async fn create_memory(
         return Err(e);
     }
 
-    if let Some((subj, pred, obj)) = &resolved {
-        let graph_input = MemoryGraphInput {
-            tenant_id: &actor.tenant_id,
-            user_id: &actor.user_id.to_string(),
-            memory_id: id,
-            kind: &kind,
-            predicate: pred,
-            source: source.as_deref(),
-            valid_from,
-            valid_to,
-            subject_id: subj.id,
-            subject_name: &subj.display_name,
-            subject_canonical: &subj.canonical_name,
-            subject_type: "entity",
-            object_id: obj.id,
-            object_name: &obj.display_name,
-            object_canonical: &obj.canonical_name,
-            object_type: "entity",
-        };
-        let uid_str = actor.user_id.to_string();
-        let graph_input = MemoryGraphInput {
-            user_id: &uid_str,
-            ..graph_input
-        };
-        if let Err(e) = graph::upsert_memory(state, &graph_input).await {
-            let _ = vectors::delete_points(state, &[id]).await;
-            revert_failed_memory(
-                state,
-                id,
-                &actor.tenant_id,
-                old_row.as_ref().map(|o| (o, old_old_valid_to)),
-            )
-            .await;
-            cleanup::enqueue_qdrant_point(&state.pool, &actor.tenant_id, id).await;
-            cleanup::enqueue_dgraph_memory(&state.pool, &actor.tenant_id, id).await;
-            return Err(e);
-        }
-    }
-
     // Truncate the superseded point's validity in Qdrant so validity filters exclude it.
     if let Some(old) = &old_row {
         if let Err(e) = vectors::set_payload(
@@ -517,29 +422,6 @@ pub async fn create_memory(
         .await
         {
             let _ = vectors::delete_points(state, &[id]).await;
-            if let Some((subj, pred, obj)) = &resolved {
-                let uid_str = actor.user_id.to_string();
-                let gi = MemoryGraphInput {
-                    tenant_id: &actor.tenant_id,
-                    user_id: &uid_str,
-                    memory_id: id,
-                    kind: &kind,
-                    predicate: pred,
-                    source: source.as_deref(),
-                    valid_from,
-                    valid_to,
-                    subject_id: subj.id,
-                    subject_name: &subj.display_name,
-                    subject_canonical: &subj.canonical_name,
-                    subject_type: "entity",
-                    object_id: obj.id,
-                    object_name: &obj.display_name,
-                    object_canonical: &obj.canonical_name,
-                    object_type: "entity",
-                };
-                let _ = graph::delete_memory(state, &actor.tenant_id, id).await;
-                let _ = gi;
-            }
             revert_failed_memory(state, id, &actor.tenant_id, Some((old, old_old_valid_to))).await;
             // Best-effort restore of the old point payload.
             let restore_to = old_old_valid_to
@@ -548,7 +430,6 @@ pub async fn create_memory(
             let _ =
                 vectors::set_payload(state, &[old.id], json!({"valid_to_ts": restore_to})).await;
             cleanup::enqueue_qdrant_point(&state.pool, &actor.tenant_id, id).await;
-            cleanup::enqueue_dgraph_memory(&state.pool, &actor.tenant_id, id).await;
             return Err(e);
         }
     }
@@ -568,8 +449,6 @@ pub async fn create_memory(
 
 pub struct ListMemoryParams {
     pub kinds: Option<Vec<String>>,
-    pub predicate: Option<String>,
-    pub entity_id: Option<Uuid>,
     pub source: Option<String>,
     pub as_of: OffsetDateTime,
     pub limit: usize,
@@ -581,24 +460,19 @@ pub async fn list_memories(
     actor: &AuthUser,
     p: &ListMemoryParams,
 ) -> Result<(Vec<MemoryRow>, bool), ApiError> {
-    let entity_impossible = p.entity_id.is_none() && p.source.is_some() && false;
-    let _ = entity_impossible;
     let rows: Vec<MemoryRow> = sqlx::query_as(safe_sql(format!(
         r#"SELECT {MEMORY_COLS} FROM memories
            WHERE tenant_id=$1 AND user_id=$2
+             AND predicate IS NULL
              AND ($3::text[] IS NULL OR kind = ANY($3))
-             AND ($4::text IS NULL OR predicate=$4)
-             AND ($5::uuid IS NULL OR subject_id=$5 OR object_id=$5)
-             AND ($6::text IS NULL OR source=$6)
-             AND valid_from <= $7 AND (valid_to IS NULL OR valid_to > $7)
+             AND ($4::text IS NULL OR source=$4)
+             AND valid_from <= $5 AND (valid_to IS NULL OR valid_to > $5)
            ORDER BY created_at DESC, id DESC
-           LIMIT $8 OFFSET $9"#
+           LIMIT $6 OFFSET $7"#
     )))
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
     .bind(&p.kinds)
-    .bind(&p.predicate)
-    .bind(p.entity_id)
     .bind(&p.source)
     .bind(p.as_of)
     .bind((p.limit + 1) as i64)
@@ -617,7 +491,7 @@ pub async fn get_memory_row(
     id: Uuid,
 ) -> Result<MemoryRow, ApiError> {
     let row: Option<MemoryRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3"
+        "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL"
     )))
     .bind(id)
     .bind(&actor.tenant_id)
@@ -639,11 +513,10 @@ pub async fn memory_detail_json(
             obj.insert("history".into(), json!(history_for(state, row).await));
         }
     }
-    let _ = MEMORY_GET_INCLUDES;
     v
 }
 
-/// Hard delete a memory: remove Qdrant point, Dgraph node, then the row. Any
+/// Hard delete a text memory: remove its Qdrant point, then the row. Any
 /// external failure restores what was removed and returns 503.
 pub async fn delete_memory(state: &AppState, actor: &AuthUser, id: Uuid) -> Result<(), ApiError> {
     let row = get_memory_row(state, actor, id).await?;
@@ -653,44 +526,14 @@ pub async fn delete_memory(state: &AppState, actor: &AuthUser, id: Uuid) -> Resu
 
     vectors::delete_points(state, &[id]).await?;
 
-    let mut dgraph_deleted = false;
-    if row.subject_id.is_some() && row.predicate.is_some() && row.object_id.is_some() {
-        if let Err(e) = graph::delete_memory(state, &actor.tenant_id, id).await {
-            // Restore the vector point so the memory remains searchable.
-            if let Some(d) = dense {
-                let pt = PointInput {
-                    id,
-                    dense: d,
-                    sparse: sparse_bm25(&row.text),
-                    payload,
-                };
-                let _ = vectors::upsert_points(state, std::slice::from_ref(&pt)).await;
-            } else if let Ok(mut v) = state
-                .embedder
-                .embed_batched(std::slice::from_ref(&row.text))
-                .await
-            {
-                if let Some(d) = v.pop() {
-                    let pt = PointInput {
-                        id,
-                        dense: d,
-                        sparse: sparse_bm25(&row.text),
-                        payload,
-                    };
-                    let _ = vectors::upsert_points(state, std::slice::from_ref(&pt)).await;
-                }
-            }
-            return Err(e);
-        }
-        dgraph_deleted = true;
-    }
-
-    let del = sqlx::query("DELETE FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
-        .bind(id)
-        .bind(&actor.tenant_id)
-        .bind(actor.user_id.to_string())
-        .execute(&state.pool)
-        .await;
+    let del = sqlx::query(
+        "DELETE FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL",
+    )
+    .bind(id)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id.to_string())
+    .execute(&state.pool)
+    .await;
     if let Err(e) = del {
         if let Some(d) = dense {
             let pt = PointInput {
@@ -705,9 +548,6 @@ pub async fn delete_memory(state: &AppState, actor: &AuthUser, id: Uuid) -> Resu
             {
                 cleanup::enqueue_qdrant_point(&state.pool, &actor.tenant_id, id).await;
             }
-        }
-        if dgraph_deleted {
-            let _ = graph::delete_memory(state, &actor.tenant_id, id).await;
         }
         return Err(ApiError::Internal(format!("delete memory: {e}")));
     }
