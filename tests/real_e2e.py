@@ -140,13 +140,12 @@ st, _, body = request("POST", "/v1/query", {
 q = jbody(body)
 memories = q.get("memories", []) if q else []
 check(
-    st == 200 and q and q.get("degraded") is False and len(memories) == 2,
-    "semantic query returns scoped bulk memories without degradation",
+    st == 200
+    and q
+    and q.get("degraded") is False
+    and [m["id"] for m in memories] == [target_id],
+    "semantic query returns only the relevant scoped memory without degradation",
 )
-top_ids = [m["id"] for m in memories[:1]]
-if top_ids != [target_id]:
-    print(f"     semantic ranking: {[(m['id'], m.get('score')) for m in memories]}")
-check(top_ids == [target_id], "real dense embeddings rank semantic match first")
 
 # --- Real supersession updates old Qdrant validity via outbox ---
 
@@ -225,7 +224,7 @@ check(
 )
 
 st, _, body = request("POST", "/v1/query", {
-    "q": "how did sales perform in Europe",
+    "q": "how did revenue grow",
     "include": ["chunks"],
     "limit": 10,
 })

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Boxes, Database, FileText, GitBranch, Layers, Waypoints } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { Boxes, Database, FileText, GitBranch, Layers, Search, Waypoints } from 'lucide-react'
 import { ApiError, api, type StorageStats } from './api'
 
 const KINDS: Array<{ key: keyof StorageStats['kinds']; label: string }> = [
@@ -56,6 +57,18 @@ export function Dashboard() {
 
   return (
     <div className="dash">
+      <header className="dash-head">
+        <div className="dash-heading">
+          <h1>Overview</h1>
+          <p>Stored memories, graph connections, and document chunks.</p>
+        </div>
+        <Link to="/search" state={{ focusSearch: true }} className="dash-search">
+          <Search size={15} aria-hidden="true" />
+          <span>Search your memory</span>
+          <kbd>/</kbd>
+        </Link>
+      </header>
+
       {error && (
         <div className="dash-error" role="alert">
           {error}

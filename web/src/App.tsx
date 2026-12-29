@@ -1,16 +1,31 @@
-import { useCallback, useEffect, useState } from 'react'
-import { ExternalLink, Eye, Github, LogOut, Moon, Sun, User as UserIcon, Users } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import {
+  ExternalLink,
+  Eye,
+  Github,
+  LayoutGrid,
+  LogOut,
+  Moon,
+  Search,
+  Sun,
+  User as UserIcon,
+  Users,
+} from 'lucide-react'
 import { ApiError, IMPERSONATE_KEY, api, type Whoami } from './api'
 import { Login } from './Login'
 import { Dashboard } from './Dashboard'
 import { Admin } from './Admin'
+import { Search as SearchPage } from './Search'
 import { Logo } from './Logo'
 
-type Page = 'dashboard' | 'admin'
+type Page = 'dashboard' | 'search' | 'admin'
 type Theme = 'dark' | 'light'
 
 function pageFromPath(path: string): Page {
-  return path.startsWith('/admin') ? 'admin' : 'dashboard'
+  if (path.startsWith('/admin')) return 'admin'
+  if (path.startsWith('/search')) return 'search'
+  return 'dashboard'
 }
 
 function currentTheme(): Theme {
@@ -21,19 +36,18 @@ export default function App() {
   const [user, setUser] = useState<Whoami | null>(null)
   const [loading, setLoading] = useState(true)
   const [authError, setAuthError] = useState('')
-  const [path, setPath] = useState(() => window.location.pathname)
   const [menuOpen, setMenuOpen] = useState(false)
   const [theme, setTheme] = useState<Theme>(currentTheme)
   const [version, setVersion] = useState('')
   const [repo, setRepo] = useState('https://github.com/aseemsavio/cue-store')
+  const location = useLocation()
+  const navigate = useNavigate()
+  const page = pageFromPath(location.pathname)
 
-  const go = useCallback((to: string) => {
-    if (to !== window.location.pathname + window.location.search) {
-      window.history.pushState({}, '', to)
-    }
-    setPath(window.location.pathname)
+  const go = (to: string) => {
+    navigate(to)
     setMenuOpen(false)
-  }, [])
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -45,15 +59,6 @@ export default function App() {
       // The theme still applies for this page view if storage is unavailable.
     }
   }, [theme])
-
-  useEffect(() => {
-    const onPop = () => {
-      setPath(window.location.pathname)
-      setMenuOpen(false)
-    }
-    window.addEventListener('popstate', onPop)
-    return () => window.removeEventListener('popstate', onPop)
-  }, [])
 
   useEffect(() => {
     let live = true
@@ -83,8 +88,13 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    document.title = pageFromPath(path) === 'admin' ? 'Users · Cue Store' : 'Cue Store'
-  }, [path])
+    document.title =
+      page === 'admin'
+        ? 'Users · Cue Store'
+        : page === 'search'
+          ? 'Search · Cue Store'
+          : 'Overview · Cue Store'
+  }, [page])
 
   useEffect(() => {
     if (!user) return
@@ -103,19 +113,32 @@ export default function App() {
   }, [user])
 
   useEffect(() => {
-    if (user && pageFromPath(path) === 'admin' && !user.is_admin) {
-      window.history.replaceState({}, '', '/')
-      setPath('/')
+    if (user && page === 'admin' && !user.is_admin) {
+      navigate('/', { replace: true })
     }
-  }, [user, path])
+  }, [user, page, navigate])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMenuOpen(false)
+      if (page === 'search') return
+      const target = e.target as HTMLElement | null
+      const typing =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable === true
+      const isShortcut = e.key === '/' && !typing
+      const isCommandK = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k'
+      if (isShortcut || isCommandK) {
+        e.preventDefault()
+        setMenuOpen(false)
+        navigate('/search', { state: { focusSearch: true } })
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [page, navigate])
 
   const logout = async () => {
     setMenuOpen(false)
@@ -137,7 +160,6 @@ export default function App() {
   if (loading) return <div className="loading">Loading</div>
   if (!user) return <Login authError={authError} />
 
-  const page = pageFromPath(path)
   const impersonating = user.impersonating
 
   return (
@@ -157,6 +179,22 @@ export default function App() {
           </span>
           <span className="lbl">Cue Store</span>
         </a>
+        <nav className="topnav" aria-label="Primary">
+          <NavLink
+            to="/"
+            end
+            className={({ isActive }) => `topnav-btn ${isActive ? 'active' : ''}`}
+          >
+            <LayoutGrid size={14} aria-hidden="true" /> Overview
+          </NavLink>
+          <NavLink
+            to="/search"
+            state={{ focusSearch: true }}
+            className={({ isActive }) => `topnav-btn ${isActive ? 'active' : ''}`}
+          >
+            <Search size={14} aria-hidden="true" /> Search
+          </NavLink>
+        </nav>
         <div className="spacer" />
         <button
           className="theme-toggle"
@@ -233,7 +271,36 @@ export default function App() {
         </div>
       )}
 
-      <main>{page === 'admin' && user.is_admin ? <Admin user={user} /> : <Dashboard />}</main>
+      <main>
+        <Routes>
+          <Route path="/" element={<Dashboard />} />
+          <Route path="/search" element={<SearchPage user={user} />} />
+          <Route
+            path="/admin/*"
+            element={user.is_admin ? <Admin user={user} /> : <Navigate to="/" replace />}
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </main>
+
+      <nav className="bottomnav" aria-label="Primary mobile">
+        <NavLink
+          to="/"
+          end
+          className={({ isActive }) => `bottomnav-btn ${isActive ? 'active' : ''}`}
+        >
+          <LayoutGrid size={18} aria-hidden="true" />
+          Overview
+        </NavLink>
+        <NavLink
+          to="/search"
+          state={{ focusSearch: true }}
+          className={({ isActive }) => `bottomnav-btn ${isActive ? 'active' : ''}`}
+        >
+          <Search size={18} aria-hidden="true" />
+          Search
+        </NavLink>
+      </nav>
     </div>
   )
 }

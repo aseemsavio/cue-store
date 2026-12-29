@@ -100,6 +100,7 @@ and report `"degraded": true`.
 | `MAX_CHUNK_BYTES` | `32768` | Max chunk text bytes |
 | `MAX_QUERY_LIMIT` | `100` | Max query `limit` (query default limit is `20`) |
 | `RRF_K` | `60` | Reciprocal rank fusion constant |
+| `QUERY_MIN_SCORE` | `0.55` | Minimum dense cosine score for Qdrant neighbors to enter hybrid fusion; lexical/sparse matches are unaffected |
 | `DEFAULT_TOKEN_BUDGET` | `800` | Default query token budget estimate (`ceil(chars/4)`, min 1) |
 
 List limits: memories and documents default `50`, maximum `100`. Cursors are HMAC-signed

@@ -47,6 +47,20 @@ test.describe('Cue Store web UI', () => {
     expect(memRes.status()).toBe(201)
     const memId = (await memRes.json()).id as string
 
+    const pageStamp = `pgtok${Date.now()}${Math.floor(Math.random() * 100000)}`
+    const pagingRes = await page.request.post('/v1/memories/batch', {
+      data: {
+        memories: Array.from({ length: 11 }, (_, i) => ({
+          kind: 'note',
+          text: `e2e paging ${pageStamp} item ${i}`,
+          source: 'e2e',
+        })),
+      },
+      headers: mutationHeaders,
+    })
+    expect(pagingRes.status()).toBe(201)
+    const pagingIds = ((await pagingRes.json()).memories as Array<{ id: string }>).map((m) => m.id)
+
     const relRes = await page.request.post('/v1/graph/relations', {
       data: {
         subject: 'cue',
@@ -76,13 +90,14 @@ test.describe('Cue Store web UI', () => {
     })
     expect(v2Res.status()).toBe(201)
 
-    await test.step('dashboard shows storage metrics only', async () => {
+    await test.step('dashboard shows storage metrics and primary navigation', async () => {
       await page.goto('/')
-      await expect(page).toHaveTitle('Cue Store')
+      await expect(page).toHaveTitle('Overview · Cue Store')
       await expect(page.getByRole('link', { name: 'Cue Store' })).toBeVisible()
-      await expect(page.locator('.topnav').getByRole('button', { name: 'Search' })).toHaveCount(0)
-      await expect(page.locator('.topnav').getByRole('button', { name: 'Documents' })).toHaveCount(0)
+      await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeVisible()
+      await expect(page.getByRole('link', { name: 'Search', exact: true })).toBeVisible()
       await expect(page.locator('.topbar').getByRole('button', { name: 'Users' })).toHaveCount(0)
+      await expect(page.locator('.dash-search')).toBeVisible()
       await expect(page.locator('.metric-card')).toHaveCount(6)
       await expect(page.locator('[data-metric="memories"] .metric-value')).toHaveText(/[1-9]/)
       await expect(page.locator('[data-metric="relations"] .metric-value')).toHaveText(/[1-9]/)
@@ -99,6 +114,56 @@ test.describe('Cue Store web UI', () => {
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
       await toggle.click()
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    })
+
+    await test.step('search is quiet until queried, then shows memories, documents and graph results', async () => {
+      await page.getByRole('link', { name: 'Search', exact: true }).click()
+      await page.waitForURL(/\/search$/)
+      await expect(page).toHaveTitle('Search · Cue Store')
+
+      const searchbox = page.getByRole('searchbox', { name: /search/i })
+      await expect(searchbox).toBeVisible()
+      await expect(page.locator('.result-card')).toHaveCount(0)
+      await expect(page.locator('.search-empty')).toHaveCount(0)
+
+      await searchbox.fill(String(stamp))
+      await page.waitForTimeout(400)
+      await expect(page.locator('.result-card')).toHaveCount(0)
+      await searchbox.press('Enter')
+      await page.waitForURL(new RegExp(`/search\\?q=${stamp}$`))
+      await expect(page.locator('.result-card.memory-card', { hasText: marker })).toBeVisible()
+      await expect(page.locator('.result-card.chunk-card', { hasText: docTitle })).toBeVisible()
+      await expect(page.locator('.result-card.relation-card', { hasText: marker })).toBeVisible()
+
+      await page.reload()
+      await expect(searchbox).toHaveValue(String(stamp))
+      await expect(page.locator('.result-card.memory-card', { hasText: marker })).toBeVisible()
+    })
+
+    await test.step('search pagination and query are deep-linkable from the URL', async () => {
+      const searchbox = page.getByRole('searchbox', { name: /search/i })
+      await page.goto('/search')
+      await searchbox.fill(pageStamp)
+      await searchbox.press('Enter')
+      await page.waitForURL(/\/search\?q=/)
+      await expect(page.locator('.result-card.memory-card')).toHaveCount(10)
+      await page.getByRole('button', { name: /Next/i }).click()
+      await page.waitForURL(/[?&]page=2/)
+      await expect(page.locator('.pager-page')).toHaveText('Page 2')
+      await expect(page.locator('.result-card.memory-card')).toHaveCount(1)
+
+      await page.reload()
+      await expect(page.locator('.pager-page')).toHaveText('Page 2')
+      await expect(searchbox).toHaveValue(pageStamp)
+      await expect(page.locator('.result-card.memory-card')).toHaveCount(1)
+
+      await page.getByRole('button', { name: /Previous/i }).click()
+      await page.waitForURL((url) => !url.search.includes('page='))
+      await expect(page.locator('.pager-page')).toHaveText('Page 1')
+      await expect(page.locator('.result-card.memory-card')).toHaveCount(10)
+
+      await page.getByRole('link', { name: 'Overview', exact: true }).click()
+      await expect(page.locator('.metric-card')).toHaveCount(6)
     })
 
     await test.step('admin users list and impersonation banner', async () => {
@@ -126,6 +191,10 @@ test.describe('Cue Store web UI', () => {
       await expect(page.locator('.topbar')).toBeVisible()
     })
 
+    await page.request.post('/v1/memories/batch-delete', {
+      data: { ids: pagingIds },
+      headers: mutationHeaders,
+    })
     await page.request.delete(`/v1/memories/${memId}`, { headers: mutationHeaders })
     await page.request.delete(`/v1/graph/relations/${relId}`, { headers: mutationHeaders })
     await page.request.delete(`/v1/documents/${docId}`, { headers: mutationHeaders })

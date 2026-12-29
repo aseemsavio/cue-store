@@ -353,7 +353,9 @@ include set) additionally require `documents:read`.
   item is always included.
 - `include` defaults to `memories` and `chunks`; projections are opt-in otherwise.
 - Hybrid retrieval over text memories and document chunks: Qdrant dense + sparse BM25
-  prefetch with RRF fusion (`RRF_K=60`), plus app-side lexical BM25 fused via RRF. Queries
+  prefetch with RRF fusion (`RRF_K=60`), plus app-side lexical BM25 fused via RRF. Dense
+  neighbors below `QUERY_MIN_SCORE` (default `0.55`) are excluded from fusion so unrelated
+  queries can return empty lists; sparse BM25 and lexical matches are unaffected. Queries
   are tenant/user scoped and filter on `as_of` validity. Qdrant/embedding failures degrade
   gracefully (`"degraded":true`) rather than failing the request.
 - Response:

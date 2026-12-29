@@ -31,8 +31,13 @@ provider. No Redis, no ORM, no local state.
 
 - **Login**: redirects to `/auth/login` for OIDC PKCE sign-in; shows error hints.
 - **Dashboard**: read-only storage metrics for memories by kind, graph relations,
-  entities, vectors, documents, versions, and chunks. The UI shows no search, document
-  browser, or upload form; retrieval and document ingestion are API/MCP surfaces.
+  entities, vectors, documents, versions, and chunks.
+- **Search**: unified read-only recall across every stored type. Press Enter to search;
+  the query and current page stay in the URL for reloads and sharing. Results combine
+  memories (facts, preferences, events, skills, notes), graph entities and relations, and
+  document passages with highlighted matches and Previous/Next pagination. Jump in from
+  the Overview search action or the `/` and `Cmd/Ctrl+K` shortcuts. Document upload and
+  writes remain API/MCP surfaces.
 - **Admin**: searchable tenant user list, impersonate button when
   `IMPERSONATION_ENABLED=true`, sticky impersonation banner with Exit.
 - **User menu**: identity and logout.
