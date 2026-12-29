@@ -1,13 +1,11 @@
 import { useEffect, useState } from 'react'
-import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import {
   ExternalLink,
   Eye,
   Github,
-  LayoutGrid,
   LogOut,
   Moon,
-  Search,
   Sun,
   User as UserIcon,
   Users,
@@ -179,22 +177,6 @@ export default function App() {
           </span>
           <span className="lbl">Cue Store</span>
         </a>
-        <nav className="topnav" aria-label="Primary">
-          <NavLink
-            to="/"
-            end
-            className={({ isActive }) => `topnav-btn ${isActive ? 'active' : ''}`}
-          >
-            <LayoutGrid size={14} aria-hidden="true" /> Overview
-          </NavLink>
-          <NavLink
-            to="/search"
-            state={{ focusSearch: true }}
-            className={({ isActive }) => `topnav-btn ${isActive ? 'active' : ''}`}
-          >
-            <Search size={14} aria-hidden="true" /> Search
-          </NavLink>
-        </nav>
         <div className="spacer" />
         <button
           className="theme-toggle"
@@ -282,25 +264,6 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
-
-      <nav className="bottomnav" aria-label="Primary mobile">
-        <NavLink
-          to="/"
-          end
-          className={({ isActive }) => `bottomnav-btn ${isActive ? 'active' : ''}`}
-        >
-          <LayoutGrid size={18} aria-hidden="true" />
-          Overview
-        </NavLink>
-        <NavLink
-          to="/search"
-          state={{ focusSearch: true }}
-          className={({ isActive }) => `bottomnav-btn ${isActive ? 'active' : ''}`}
-        >
-          <Search size={18} aria-hidden="true" />
-          Search
-        </NavLink>
-      </nav>
     </div>
   )
 }

@@ -396,6 +396,15 @@ export function Search({ user }: { user: Whoami }) {
               <X size={15} />
             </button>
           )}
+          <button
+            type="submit"
+            className="search-submit"
+            aria-label="Search"
+            title="Search"
+            disabled={!draft.trim()}
+          >
+            <ArrowRight size={16} strokeWidth={2.2} aria-hidden="true" />
+          </button>
         </form>
       </div>
 
