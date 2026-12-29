@@ -44,6 +44,7 @@ import {
 import {
   NODE_H,
   NODE_W,
+  layoutFocus,
   layoutInitial,
   placeNewNodes,
   type LayoutEdge,
@@ -407,6 +408,13 @@ function GraphCanvas() {
   const selectedIdRef = useRef<string | null>(null)
   const selectedRelRef = useRef<string | null>(null)
   const focusTickRef = useRef(0)
+  const focusIdRef = useRef<string | null>(null)
+  const focusedPositionsRef = useRef<Map<string, LayoutPoint> | null>(null)
+  const leavingRef = useRef(false)
+  const exitFocusRef = useRef<() => void>(() => {})
+  const savedViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(null)
+  const exitTimerRef = useRef<number | null>(null)
+  const returnTimerRef = useRef<number | null>(null)
   const queueRef = useRef<string[]>([])
   const activeRef = useRef(0)
   const pumpRef = useRef<() => void>(() => {})
@@ -422,6 +430,8 @@ function GraphCanvas() {
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [selectedRelId, setSelectedRelId] = useState<string | null>(null)
+  const [focusId, setFocusId] = useState<string | null>(null)
+  const [focusTransition, setFocusTransition] = useState<'none' | 'leaving' | 'returning'>('none')
   const [detail, setDetail] = useState<GraphEntityDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [toast, setToast] = useState('')
@@ -439,6 +449,8 @@ function GraphCanvas() {
       aliveRef.current = false
       if (fitTimerRef.current !== null) window.clearTimeout(fitTimerRef.current)
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
+      if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current)
+      if (returnTimerRef.current !== null) window.clearTimeout(returnTimerRef.current)
     }
   }, [])
 
@@ -482,14 +494,39 @@ function GraphCanvas() {
       }
     }
 
+    // Focus mode (double-click): show only the focused entity, its first-level
+    // neighbors and the relations between them, in a clean overlap-free ring.
+    const focusedId = focusIdRef.current && store.entities.has(focusIdRef.current)
+      ? focusIdRef.current
+      : null
+    let focusedNodes: Set<string> | null = null
+    let focusedEdges: Set<string> | null = null
+    let focusPositions: Map<string, LayoutPoint> | null = null
+    if (focusedId) {
+      const focusNeighbors = new Set<string>()
+      const focusEdgeIds = new Set<string>()
+      for (const [relationId, relation] of store.relations) {
+        if (relation.source !== focusedId && relation.target !== focusedId) continue
+        focusEdgeIds.add(relationId)
+        if (relation.source !== focusedId) focusNeighbors.add(relation.source)
+        if (relation.target !== focusedId) focusNeighbors.add(relation.target)
+      }
+      focusedNodes = new Set([focusedId, ...focusNeighbors])
+      focusedEdges = focusEdgeIds
+      focusPositions = layoutFocus(focusedId, [...focusNeighbors])
+    }
+    focusedPositionsRef.current = focusPositions
+
     const nextNodes: EntityNode[] = []
     for (const [id, entity] of store.entities) {
-      const position = store.positions.get(id)
+      if (focusedNodes && !focusedNodes.has(id)) continue
+      const position = focusPositions?.get(id) ?? store.positions.get(id)
       if (!position) continue
       nextNodes.push({
         id,
         type: 'entity',
         position,
+        measured: { width: NODE_W, height: NODE_H },
         data: {
           name: entity.name,
           type: entity.type,
@@ -505,6 +542,7 @@ function GraphCanvas() {
     }
     const nextEdges: RelationEdge[] = []
     for (const [id, relation] of store.relations) {
+      if (focusedEdges && !focusedEdges.has(id)) continue
       if (!store.entities.has(relation.source) || !store.entities.has(relation.target)) continue
       nextEdges.push({
         id: `rel:${id}`,
@@ -535,8 +573,12 @@ function GraphCanvas() {
     activeRef.current = 0
     selectedIdRef.current = null
     selectedRelRef.current = null
+    focusIdRef.current = null
+    savedViewportRef.current = null
     setSelectedId(null)
     setSelectedRelId(null)
+    setFocusId(null)
+    setFocusTransition('none')
     setDetail(null)
     setDetailLoading(false)
     setToast('')
@@ -567,7 +609,15 @@ function GraphCanvas() {
         if (fitTimerRef.current !== null) window.clearTimeout(fitTimerRef.current)
         fitTimerRef.current = window.setTimeout(() => {
           if (cancelled) return
-          void rfRef.current.fitView({ padding: 0.26, minZoom: 0.82, maxZoom: 1.05, duration: 420 })
+          const narrow = (wrapRef.current?.clientWidth ?? 1000) <= 640
+          void rfRef.current.fitView({
+            padding: narrow
+              ? { top: 128, right: 24, bottom: 64, left: 24 }
+              : { top: 60, right: 48, bottom: 48, left: 48 },
+            minZoom: 0.82,
+            maxZoom: 1.05,
+            duration: 420,
+          })
         }, 90)
       } catch (error) {
         if (cancelled || generationRef.current !== generation) return
@@ -747,6 +797,8 @@ function GraphCanvas() {
         if (searchOpen) {
           setSearchOpen(false)
           searchInputRef.current?.blur()
+        } else if (focusIdRef.current) {
+          exitFocusRef.current()
         } else {
           clearSelection()
         }
@@ -811,6 +863,13 @@ function GraphCanvas() {
   const chooseEntity = (entity: GraphEntity) => {
     if (phase === 'loading') return
     const store = storeRef.current
+    if (focusIdRef.current) {
+      focusIdRef.current = null
+      savedViewportRef.current = null
+      leavingRef.current = false
+      setFocusId(null)
+      setFocusTransition('none')
+    }
     const newIds = new Set<string>()
     const name = entity.display_name || entity.canonical_name || entity.id
     const existing = store.entities.get(entity.id)
@@ -866,9 +925,82 @@ function GraphCanvas() {
     commit()
   }
 
+  const enterFocus = (id: string) => {
+    const store = storeRef.current
+    if (!store.entities.has(id) || focusIdRef.current === id) return
+    if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current)
+    if (returnTimerRef.current !== null) window.clearTimeout(returnTimerRef.current)
+    leavingRef.current = false
+    if (!focusIdRef.current) savedViewportRef.current = rfRef.current.getViewport()
+    const alreadySelected = selectedIdRef.current === id
+    focusIdRef.current = id
+    setFocusId(id)
+    setFocusTransition('none')
+    selectedIdRef.current = id
+    selectedRelRef.current = null
+    focusTickRef.current += 1
+    setSelectedId(id)
+    setSelectedRelId(null)
+    store.failed.delete(id)
+    commit()
+    if (alreadySelected) enqueueExpand(id)
+    else void openEntity(id)
+    if (fitTimerRef.current !== null) window.clearTimeout(fitTimerRef.current)
+    fitTimerRef.current = window.setTimeout(() => {
+      if (!aliveRef.current) return
+      const narrow = (wrapRef.current?.clientWidth ?? 1000) <= 640
+      void rfRef.current.fitView({
+        padding: narrow
+          ? { top: 160, right: 20, bottom: 84, left: 20 }
+          : { top: 78, right: 72, bottom: 72, left: 72 },
+        maxZoom: 1.2,
+        minZoom: 0.55,
+        duration: 520,
+      })
+    }, 90)
+  }
+
+  const exitFocus = () => {
+    if (!focusIdRef.current || leavingRef.current) return
+    leavingRef.current = true
+    setFocusTransition('leaving')
+    if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current)
+    exitTimerRef.current = window.setTimeout(() => {
+      if (!aliveRef.current) return
+      const saved = savedViewportRef.current
+      savedViewportRef.current = null
+      focusIdRef.current = null
+      leavingRef.current = false
+      selectedIdRef.current = null
+      selectedRelRef.current = null
+      focusTickRef.current += 1
+      setFocusId(null)
+      setSelectedId(null)
+      setSelectedRelId(null)
+      setDetail(null)
+      setDetailLoading(false)
+      commit()
+      setFocusTransition('returning')
+      if (returnTimerRef.current !== null) window.clearTimeout(returnTimerRef.current)
+      returnTimerRef.current = window.setTimeout(() => {
+        if (aliveRef.current) setFocusTransition('none')
+      }, 360)
+      if (saved) {
+        window.setTimeout(() => {
+          if (aliveRef.current) void rfRef.current.setViewport(saved, { duration: 420 })
+        }, 30)
+      }
+    }, 150)
+  }
+  exitFocusRef.current = exitFocus
+
   const handlePaneClick = () => {
-    clearSelection()
     setSearchOpen(false)
+    if (focusIdRef.current) {
+      exitFocus()
+      return
+    }
+    clearSelection()
   }
 
   const zoomBy = (direction: 'in' | 'out') => {
@@ -877,12 +1009,13 @@ function GraphCanvas() {
   }
 
   const fitGraph = () => {
-    void rfRef.current.fitView({ padding: 0.3, minZoom: 0.34, maxZoom: 1.05, duration: 320 })
+    void rfRef.current.fitView({ padding: 40, minZoom: 0.34, maxZoom: 1.05, duration: 320 })
   }
 
   const store = storeRef.current
   const selectedEntity = selectedId ? store.entities.get(selectedId) : undefined
   const selectedRelation = selectedRelId ? store.relations.get(selectedRelId) : undefined
+  const labelPositions = focusedPositionsRef.current ?? store.positions
   const focusLabels: Array<{
     relation: RelationMeta
     point: { x: number; y: number }
@@ -891,11 +1024,11 @@ function GraphCanvas() {
   if (selectedEntity) {
     for (const relation of store.relations.values()) {
       if (relation.source !== selectedEntity.id && relation.target !== selectedEntity.id) continue
-      const point = relationLabelPoint(relation, store.positions)
+      const point = relationLabelPoint(relation, labelPositions)
       if (point) focusLabels.push({ relation, point, kind: 'related' })
     }
   } else if (selectedRelation) {
-    const point = relationLabelPoint(selectedRelation, store.positions)
+    const point = relationLabelPoint(selectedRelation, labelPositions)
     if (point) focusLabels.push({ relation: selectedRelation, point, kind: 'selected' })
   }
   const focusTick = focusTickRef.current
@@ -907,11 +1040,14 @@ function GraphCanvas() {
     : 0
   const lod = vp.zoom < 0.56 ? 'far' : 'near'
   const zoomPercent = Math.round(vp.zoom * 100)
+  const focusedEntity = focusId ? store.entities.get(focusId) : undefined
 
   return (
     <div
       ref={wrapRef}
-      className="graph-canvas"
+      className={`graph-canvas ${focusId ? 'is-focus' : ''} ${
+        focusTransition === 'leaving' ? 'is-leaving-focus' : ''
+      } ${focusTransition === 'returning' ? 'is-returning' : ''}`}
       data-zoom={lod}
       onPointerDown={() => setHasMoved(true)}
       onWheel={() => setHasMoved(true)}
@@ -925,6 +1061,7 @@ function GraphCanvas() {
         onNodeClick={(_, node) => {
           void openEntity(node.id)
         }}
+        onNodeDoubleClick={(_, node) => enterFocus(node.id)}
         onEdgeClick={(_, edge) => selectEdge(edge as RelationEdge)}
         onPaneClick={handlePaneClick}
         minZoom={0.2}
@@ -1095,9 +1232,20 @@ function GraphCanvas() {
         </div>
       )}
 
-      {phase === 'ready' && !hasMoved && (
+      {phase === 'ready' && !hasMoved && !focusId && (
         <div className="g-hint" aria-hidden="true">
           Drag to pan · Scroll to move · Pinch to zoom
+        </div>
+      )}
+
+      {focusId && phase === 'ready' && (
+        <div className="g-focus-pill" role="status">
+          <span className="g-stats-dot" aria-hidden="true" />
+          <span>
+            Focused · <b>{focusedEntity?.name ?? 'Entity'}</b>
+          </span>
+          <span className="g-stats-sep" aria-hidden="true" />
+          <span>Click outside to exit</span>
         </div>
       )}
 
@@ -1141,7 +1289,7 @@ function GraphCanvas() {
         </div>
       )}
 
-      {selectedEntity && phase !== 'loading' && (
+      {selectedEntity && !focusId && phase !== 'loading' && (
         <aside className="g-inspector nowheel" aria-label="Selected entity">
           <button
             type="button"
@@ -1192,7 +1340,7 @@ function GraphCanvas() {
         </aside>
       )}
 
-      {selectedRelation && !selectedEntity && phase !== 'loading' && (
+      {selectedRelation && !selectedEntity && !focusId && phase !== 'loading' && (
         <aside className="g-inspector nowheel" aria-label="Selected relation">
           <button
             type="button"

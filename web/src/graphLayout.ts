@@ -304,6 +304,31 @@ function findSpot(
   return best
 }
 
+/** Clean radial ego layout for a double-clicked entity: no overlaps, focus centered. */
+export function layoutFocus(focusId: string, neighborIds: string[]): Map<string, LayoutPoint> {
+  const result = new Map<string, LayoutPoint>()
+  result.set(focusId, { x: -NODE_W / 2, y: -NODE_H / 2 })
+  const neighbors = [...new Set(neighborIds)].filter((id) => id !== focusId).sort()
+  const count = neighbors.length
+  if (count === 0) return result
+  const minRadius = 350
+  const spacing = 290
+  const radius = Math.max(
+    minRadius,
+    count === 1 ? minRadius : spacing / (2 * Math.sin(Math.PI / count)),
+  )
+  // Offset by half a step so a card never sits directly under the top-center HUD pill.
+  const start = -Math.PI / 2 + Math.PI / count
+  neighbors.forEach((id, index) => {
+    const angle = start + (index / count) * Math.PI * 2
+    result.set(id, {
+      x: Math.cos(angle) * radius - NODE_W / 2,
+      y: Math.sin(angle) * radius - NODE_H / 2,
+    })
+  })
+  return result
+}
+
 /** Place newly discovered nodes around already placed neighbors without moving existing ones. */
 export function placeNewNodes(
   existing: Map<string, LayoutPoint>,

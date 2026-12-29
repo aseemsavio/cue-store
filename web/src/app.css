@@ -842,12 +842,16 @@ mark {
 
 @keyframes gNodeLightA {
   0% {
+    opacity: 0.72;
+    transform: scale(0.97);
     background: var(--elev);
     box-shadow:
       inset 0 0 0 1px var(--line),
       0 10px 24px -18px rgba(0, 0, 0, 0.75);
   }
   100% {
+    opacity: 1;
+    transform: none;
     background: var(--surface);
     box-shadow:
       inset 0 0 0 1px color-mix(in srgb, var(--accent) 68%, transparent),
@@ -858,12 +862,16 @@ mark {
 }
 @keyframes gNodeLightB {
   0% {
+    opacity: 0.72;
+    transform: scale(0.97);
     background: var(--elev);
     box-shadow:
       inset 0 0 0 1px var(--line),
       0 10px 24px -18px rgba(0, 0, 0, 0.75);
   }
   100% {
+    opacity: 1;
+    transform: none;
     background: var(--surface);
     box-shadow:
       inset 0 0 0 1px color-mix(in srgb, var(--accent) 68%, transparent),
@@ -1388,6 +1396,127 @@ mark {
   font-size: 10px;
 }
 
+/* Focus view (double-click an entity) */
+.g-focus-pill {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--pill);
+  background: color-mix(in srgb, var(--elev) 88%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent),
+    0 10px 30px -18px rgba(0, 0, 0, 0.75);
+  color: var(--ink-2);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: fadeIn 0.24s var(--ease) both;
+}
+.g-focus-pill b {
+  color: var(--ink);
+}
+.g-focus-pill .g-stats-sep {
+  width: 1px;
+  height: 11px;
+  background: var(--line-strong);
+}
+.graph-canvas.is-focus .react-flow__node {
+  transition: transform 0.32s var(--ease);
+}
+.graph-canvas.is-focus .react-flow__node-entity .gnode.is-selected {
+  animation: gFocusCardIn 0.34s var(--ease) both;
+}
+.graph-canvas.is-focus .react-flow__edges .gedge-path {
+  animation: gEdgeIn 0.3s var(--ease) both;
+}
+.graph-canvas.is-leaving-focus .react-flow__node-entity .gnode,
+.graph-canvas.is-leaving-focus .react-flow__edges .gedge-flow,
+.graph-canvas.is-leaving-focus .react-flow__edges .gedge-path,
+.graph-canvas.is-leaving-focus .react-flow__edgelabel-renderer .rel-label {
+  animation: gFadeOut 0.15s var(--ease) both;
+}
+.graph-canvas.is-leaving-focus .react-flow__node-entity .gnode {
+  animation: gFocusCardOut 0.15s var(--ease) both;
+}
+.graph-canvas.is-leaving-focus .rel-focus .predicate {
+  animation: gLabelOut 0.15s var(--ease) both;
+}
+.graph-canvas.is-returning .react-flow__node-entity .gnode {
+  animation: gCardReturn 0.34s var(--ease) both;
+}
+.graph-canvas.is-returning .react-flow__edges .gedge-path {
+  animation: gEdgeIn 0.3s var(--ease) both;
+}
+
+@keyframes gFocusCardIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes gFocusCardOut {
+  0% {
+    opacity: 1;
+    transform: none;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+@keyframes gCardReturn {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes gEdgeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes gFadeOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes gLabelOut {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.94);
+  }
+}
+
 @media (max-width: 720px) {
   .g-search-wrap {
     top: 10px;
@@ -1416,5 +1545,13 @@ mark {
   }
   .g-toast {
     bottom: 102px;
+  }
+  .g-focus-pill {
+    top: 102px;
+    max-width: calc(100% - 20px);
+    padding: 0 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 8.5px;
   }
 }
