@@ -36,6 +36,13 @@ provider. No Redis, no ORM, no local state.
   memories (facts, preferences, events, skills, notes), graph entities and relations, and
   document passages with highlighted matches and Previous/Next pagination. Use `/` or
   `Cmd/Ctrl+K` to focus search. Document upload and writes remain API/MCP surfaces.
+- **Graph** (`/graph`): infinite, pan-and-zoom knowledge graph canvas reachable from the
+  graph icon in the top bar. Entity cards and predicate-labeled relations are laid out
+  automatically; as you pan or zoom, visible entities are lazily expanded via
+  `POST /v1/graph/traverse` and new nodes are placed around their neighbors without
+  moving what you are looking at. Includes entity search, click-to-inspect details, and
+  edge selection with validity and source metadata. Press `Cmd/Ctrl+K` or `/` to find an
+  entity.
 - **Storage** (`/storage`): read-only storage metrics for memories by kind, knowledge
   graph, entities, vectors, documents, versions, and chunks. Reachable from the user menu;
   the Cue Store logo and `/` shortcut return to Search.

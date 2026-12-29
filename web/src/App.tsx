@@ -7,6 +7,7 @@ import {
   Github,
   LogOut,
   Moon,
+  Network,
   Sun,
   User as UserIcon,
   Users,
@@ -16,14 +17,16 @@ import { Login } from './Login'
 import { Dashboard } from './Dashboard'
 import { Admin } from './Admin'
 import { Search as SearchPage } from './Search'
+import { Graph as GraphPage } from './Graph'
 import { Logo } from './Logo'
 
-type Page = 'storage' | 'search' | 'admin'
+type Page = 'storage' | 'search' | 'admin' | 'graph'
 type Theme = 'dark' | 'light'
 
 function pageFromPath(path: string): Page {
   if (path.startsWith('/admin')) return 'admin'
   if (path.startsWith('/storage')) return 'storage'
+  if (path.startsWith('/graph')) return 'graph'
   return 'search'
 }
 
@@ -92,7 +95,9 @@ export default function App() {
         ? 'Users · Cue Store'
         : page === 'storage'
           ? 'Storage · Cue Store'
-          : 'Search · Cue Store'
+          : page === 'graph'
+            ? 'Graph · Cue Store'
+            : 'Search · Cue Store'
   }, [page])
 
   useEffect(() => {
@@ -120,7 +125,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMenuOpen(false)
-      if (page === 'search') return
+      if (page === 'search' || page === 'graph') return
       const target = e.target as HTMLElement | null
       const typing =
         target?.tagName === 'INPUT' ||
@@ -179,6 +184,16 @@ export default function App() {
           <span className="lbl">Cue Store</span>
         </a>
         <div className="spacer" />
+        <button
+          className={`iconbtn ${page === 'graph' ? 'on' : ''}`}
+          type="button"
+          aria-label="Knowledge graph"
+          aria-current={page === 'graph' ? 'page' : undefined}
+          title="Knowledge graph"
+          onClick={() => go('/graph')}
+        >
+          <Network size={18} />
+        </button>
         <button
           className="theme-toggle"
           type="button"
@@ -258,6 +273,7 @@ export default function App() {
       <main>
         <Routes>
           <Route path="/" element={<SearchPage user={user} />} />
+          <Route path="/graph" element={<GraphPage user={user} />} />
           <Route path="/storage" element={<Dashboard />} />
           <Route
             path="/admin/*"

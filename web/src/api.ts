@@ -176,6 +176,36 @@ export type GraphEntityDetail = GraphEntity & {
   relations: GraphRelation[]
 }
 
+export type GraphTraversePath = {
+  from: GraphEndpoint
+  predicate: string
+  to: GraphEndpoint
+  memory_id: string
+  kind: string | null
+  source: string | null
+  hops: number
+  direction: string
+  valid_from: string
+  valid_to: string | null
+}
+
+export type GraphTraverseResponse = {
+  entity: GraphEndpoint
+  depth: number
+  direction: string
+  as_of: string
+  paths: GraphTraversePath[]
+}
+
+export type GraphTraverseRequest = {
+  entity: string | { id: string }
+  depth?: 1 | 2
+  direction?: 'in' | 'out' | 'both'
+  predicate?: string
+  as_of?: string
+  limit?: number
+}
+
 export class ApiError extends Error {
   status: number
   body: Record<string, unknown> | null
@@ -278,6 +308,11 @@ export const api = {
     ),
   graphEntity: (id: string, params: Record<string, string | number | undefined | null>) =>
     req<GraphEntityDetail>(`/v1/graph/entities/${encodeURIComponent(id)}${qs(params)}`),
+  graphTraverse: (body: GraphTraverseRequest) =>
+    req<GraphTraverseResponse>('/v1/graph/traverse', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 }
 
 export function initials(email: string, displayName?: string | null): string {
