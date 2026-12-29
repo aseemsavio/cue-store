@@ -11,6 +11,7 @@ Optional environment variables:
 """
 import json
 import os
+import time
 import sys
 import urllib.error
 import urllib.parse
@@ -181,7 +182,7 @@ mem_id = mem.get("id")
 check(bool(mem_id) and mem.get("text") == marker and mem.get("kind") == "fact", "memory created fields")
 check(mem.get("valid", {}).get("is_valid") is True, "memory valid at now")
 check(isinstance(mem.get("history"), list) and len(mem["history"]) == 1, "memory detail history")
-check(mem.get("triple") is None and mem.get("superseded_by") is None, "memory nullable fields")
+check("triple" not in mem and mem.get("superseded_by") is None, "memory detail excludes graph fields")
 
 st, _, body = request("GET", f"/v1/memories/{mem_id}")
 got = jbody(body)
@@ -194,7 +195,9 @@ st, _, body = request("GET", f"/v1/memories/{mem_id}?include=bogus")
 check(st == 400 and jbody(body).get("error") == "validation_error", "unknown include rejected")
 
 st, _, body = request("POST", "/v1/memories", {"kind": "fact"})
-check(st == 400 and jbody(body).get("error") == "validation_error", "memory requires text or triple")
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory requires text")
+st, _, body = request("POST", "/v1/memories", {"kind": "fact", "triple": {"subject": "a", "predicate": "b", "object": "c"}})
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory rejects triple field")
 st, _, body = request("POST", "/v1/memories", {"text": "x" * 9000})
 check(st == 413 and jbody(body).get("error") == "payload_too_large", "inline text limit 413")
 
@@ -271,8 +274,9 @@ check(st == 200, f"query 200 ({st})")
 for k in ("query", "as_of", "limit", "token_budget", "estimated_tokens", "degraded", "truncated", "next_cursor"):
     check(k in q, f"query response has {k}")
 check(q["limit"] == 10 and q["token_budget"] == 800, "query echoes limit and budget")
-for k in ("memories", "triples", "paths", "chunks"):
+for k in ("memories", "chunks"):
     check(k in q, f"query default includes {k}")
+check("triples" not in q and "paths" not in q, "query excludes graph projections")
 ids = [m.get("id") for m in q.get("memories", [])]
 check(mem_id in ids, "query lexical finds created memory")
 check(any("score" in m for m in q["memories"]), "query memory has score")
@@ -296,10 +300,143 @@ check("chunks" not in qb and "triples" not in qb, "query include projections opt
 
 st, _, body = request("POST", "/v1/query", {"q": marker, "include": ["bogus"]})
 check(st == 400 and jbody(body).get("error") == "validation_error", "query unknown include rejected")
+st, _, body = request("POST", "/v1/query", {"q": marker, "include": ["triples"]})
+check(st == 400 and jbody(body).get("error") == "validation_error", "query graph include removed")
 st, _, body = request("POST", "/v1/query", {"q": marker, "limit": 101})
 check(st == 400 and jbody(body).get("error") == "validation_error", "query limit max")
 st, _, body = request("POST", "/v1/query", {"q": marker, "cursor": "bad.cursor"})
 check(st == 400 and jbody(body).get("error") == "validation_error", "query invalid cursor rejected")
+
+# --- Graph relations ---
+
+alice = f"Alice {uuid.uuid4().hex[:8]}"
+acme = f"Acme {uuid.uuid4().hex[:8]}"
+st, _, body = request(
+    "POST",
+    "/v1/graph/relations",
+    {
+        "subject": alice,
+        "predicate": "works at",
+        "object": acme,
+        "valid_from": "2020-01-01T00:00:00Z",
+        "source": "graph-smoke",
+    },
+)
+rel = jbody(body)
+check(st == 201, f"create relation 201 ({st})")
+rel_id = rel.get("id")
+check(bool(rel_id) and rel.get("predicate") == "WORKS_AT", "relation predicate canonicalized")
+check(rel.get("subject", {}).get("name") == alice and rel.get("object", {}).get("name") == acme, "relation resolves entities")
+check(rel.get("valid", {}).get("is_valid") is True, "relation valid at now")
+alice_id = rel["subject"]["id"]
+acme_id = rel["object"]["id"]
+
+st, _, body = request("GET", f"/v1/graph/relations?subject_id={alice_id}&predicate=WORKS_AT")
+rl = jbody(body)
+check(st == 200 and any(r["id"] == rel_id for r in rl.get("relations", [])), "list relations filter")
+
+st, _, body = request("GET", f"/v1/graph/entities?q={urllib.parse.quote(alice)}")
+el = jbody(body)
+check(st == 200 and any(e["id"] == alice_id for e in el.get("entities", [])), "list entities search")
+st, _, body = request("GET", f"/v1/graph/entities/{alice_id}")
+ed = jbody(body)
+check(st == 200 and any(r["id"] == rel_id for r in ed.get("relations", [])), "get entity with active relations")
+
+st, _, body = request("POST", "/v1/graph/traverse", {"entity": {"id": alice_id}, "depth": 1, "direction": "out", "limit": 10})
+tr = jbody(body)
+check(st == 200 and any(p["memory_id"] == rel_id for p in tr.get("paths", [])), "traverse outgoing relations")
+st, _, body = request("POST", "/v1/graph/traverse", {"entity": alice_id, "depth": 1, "direction": "in", "limit": 10})
+tr_in = jbody(body)
+check(st == 200 and not any(p["memory_id"] == rel_id for p in tr_in.get("paths", [])), "traverse incoming excludes outgoing")
+st, _, body = request("POST", "/v1/graph/traverse", {"entity": "no such entity graph", "depth": 1})
+check(st == 404 and jbody(body).get("error") == "not_found", "traverse unknown entity 404")
+
+batch_marker = uuid.uuid4().hex
+batch_body = {
+    "relations": [
+        {"subject": alice, "predicate": "likes", "object": f"coffee {batch_marker}", "source": f"graph-batch-{batch_marker}"},
+        {"subject": alice, "predicate": "lives_in", "object": "Berlin", "source": f"graph-batch-{batch_marker}"},
+    ]
+}
+st, _, body = request("POST", "/v1/graph/relations/batch", batch_body)
+br = jbody(body)
+check(st == 201 and br.get("count") == 2 and len(br.get("relations", [])) == 2, f"batch relations 201 ({st})")
+batch_ids = [r["id"] for r in br.get("relations", [])]
+
+fail_source = f"graph-fail-{uuid.uuid4().hex}"
+st, _, body = request(
+    "POST",
+    "/v1/graph/relations/batch",
+    {
+        "relations": [
+            {"subject": alice, "predicate": "prefers", "object": "tea", "source": fail_source},
+            {"subject": alice, "predicate": "", "object": "tea", "source": fail_source},
+        ]
+    },
+)
+check(st == 400 and jbody(body).get("error") == "validation_error", "invalid batch rejected")
+st, _, body = request("GET", f"/v1/graph/relations?source={fail_source}")
+check(st == 200 and jbody(body).get("relations") == [], "failed batch leaves no relations")
+
+idem_g = "graph-idem-" + uuid.uuid4().hex
+idem_g_body = {"relations": [{"subject": alice, "predicate": "uses", "object": f"tool {uuid.uuid4().hex}", "source": "graph-idem"}]}
+st1, _, b1 = request("POST", "/v1/graph/relations/batch", idem_g_body, {"Idempotency-Key": idem_g})
+st2, h2, b2 = request("POST", "/v1/graph/relations/batch", idem_g_body, {"Idempotency-Key": idem_g})
+g1 = jbody(b1)
+g2 = jbody(b2)
+check(st1 == 201 and st2 == 201 and g1["relations"][0]["id"] == g2["relations"][0]["id"], "graph batch idempotent replay")
+check(hget(h2, "idempotency-replayed") == "true", "graph idempotent replay header")
+batch_ids.append(g1["relations"][0]["id"])
+
+st, _, body = request("GET", f"/v1/memories/{rel_id}")
+check(st == 404 and jbody(body).get("error") == "not_found", "relations excluded from memory get")
+st, _, body = request("DELETE", f"/v1/memories/{rel_id}")
+check(st == 404 and jbody(body).get("error") == "not_found", "relations excluded from memory delete")
+
+sup_new = f"Globex {uuid.uuid4().hex[:8]}"
+st, _, body = request(
+    "POST",
+    "/v1/graph/relations",
+    {
+        "subject": alice,
+        "predicate": "WORKS_AT",
+        "object": sup_new,
+        "valid_from": "2021-01-01T00:00:00Z",
+        "supersedes": rel_id,
+        "source": "graph-smoke",
+    },
+)
+sup_rel = jbody(body)
+check(st == 201 and sup_rel.get("supersedes_id") == rel_id, f"supersede relation ({st})")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/relations?subject_id={alice_id}&predicate=WORKS_AT&as_of=2020-06-01T00:00:00Z",
+)
+old_ids = [r["id"] for r in jbody(body).get("relations", [])]
+check(rel_id in old_ids and sup_rel["id"] not in old_ids, "superseded relation valid in past")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/relations?subject_id={alice_id}&predicate=WORKS_AT&as_of=2022-01-01T00:00:00Z",
+)
+new_ids = [r["id"] for r in jbody(body).get("relations", [])]
+check(sup_rel["id"] in new_ids and rel_id not in new_ids, "superseding relation valid now")
+st, _, body = request(
+    "POST",
+    "/v1/graph/relations",
+    {"subject": alice, "predicate": "WORKS_AT", "object": "Initech", "valid_from": "2022-01-01T00:00:00Z", "supersedes": rel_id},
+)
+check(st in (400, 409), "superseding superseded relation conflicts")
+
+st, _, _ = request("DELETE", f"/v1/graph/relations/{rel_id}")
+check(st == 204, "delete relation 204")
+st, _, body = request("DELETE", f"/v1/graph/relations/{rel_id}")
+check(st == 404 and jbody(body).get("error") == "not_found", "delete relation missing 404")
+st, _, body = request("POST", "/v1/graph/relations/batch-delete", {"ids": batch_ids})
+bd = jbody(body)
+check(st == 200 and bd.get("deleted") == len(batch_ids) and len(bd.get("results", [])) == len(batch_ids), "batch delete relations")
+st, _, body = request("POST", "/v1/graph/relations/batch-delete", {"ids": batch_ids})
+check(st == 404 and jbody(body).get("error") == "not_found", "batch delete missing 404")
+request("DELETE", f"/v1/graph/relations/{sup_rel['id']}")
 
 # --- Documents ---
 
@@ -365,6 +502,153 @@ check(st == 204, "delete document 204")
 st, _, body = request("GET", f"/v1/documents/{doc_id}")
 check(st == 404 and jbody(body).get("error") == "not_found", "deleted document 404")
 
+# --- Bulk API and async imports ---
+
+bmarker = f"bulk-memory-{uuid.uuid4()}"
+st, _, body = request("POST", "/v1/memories/batch", {"memories": [
+    {"kind": "fact", "text": f"{bmarker} one", "source": "bulk-smoke", "valid_from": "2020-01-01T00:00:00Z"},
+    {"kind": "note", "text": f"{bmarker} two", "source": "bulk-smoke", "valid_from": "2020-01-01T00:00:00Z"},
+]})
+bm = jbody(body)
+check(st == 201 and bm.get("count") == 2 and len(bm.get("memories", [])) == 2, f"batch memories 201 ({st})")
+bulk_mem_ids = [m["id"] for m in bm.get("memories", [])]
+st, _, body = request("GET", f"/v1/memories/{bulk_mem_ids[0]}")
+check(st == 200 and jbody(body).get("text") == f"{bmarker} one", "batch memory readable")
+
+fail_src = f"bulk-fail-{uuid.uuid4()}"
+st, _, body = request("POST", "/v1/memories/batch", {"memories": [
+    {"text": "valid but rolled back", "source": fail_src},
+    {"text": "", "source": fail_src},
+]})
+check(st == 400 and jbody(body).get("error") == "validation_error", "invalid memory batch rejected")
+st, _, body = request("GET", f"/v1/memories?source={fail_src}")
+check(st == 200 and jbody(body).get("memories") == [], "invalid memory batch leaves no rows")
+st, _, body = request("POST", "/v1/memories/batch", {"memories": [{"text": "x"} for _ in range(101)]})
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory batch cap 100")
+st, _, body = request("POST", "/v1/memories/batch", {"bogus": []})
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory batch unknown field rejected")
+
+idem_b = "bulk-idem-" + uuid.uuid4().hex
+idem_b_body = {"memories": [{"text": f"bulk idem {uuid.uuid4()}", "source": "bulk-idem"}]}
+st1, _, b1 = request("POST", "/v1/memories/batch", idem_b_body, {"Idempotency-Key": idem_b})
+st2, h2, b2 = request("POST", "/v1/memories/batch", idem_b_body, {"Idempotency-Key": idem_b})
+bi1 = jbody(b1)
+bi2 = jbody(b2)
+check(st1 == 201 and st2 == 201 and bi1["memories"][0]["id"] == bi2["memories"][0]["id"], "memory batch idempotent replay")
+check(hget(h2, "idempotency-replayed") == "true", "memory batch replay header")
+st3, _, b3 = request("POST", "/v1/memories/batch", {"memories": [{"text": "different"}]}, {"Idempotency-Key": idem_b})
+check(st3 == 409 and jbody(b3).get("error") == "idempotency_mismatch", "memory batch idempotency mismatch")
+bulk_mem_ids.append(bi1["memories"][0]["id"])
+
+st, _, body = request("POST", "/v1/memories/batch", {"memories": [
+    {"kind": "fact", "text": "batch sup old", "source": "bulk-sup", "valid_from": "2020-01-01T00:00:00Z"}
+]})
+old_mem = jbody(body)["memories"][0]["id"]
+st, _, body = request("POST", "/v1/memories/batch", {"memories": [
+    {"kind": "fact", "text": "batch sup new", "source": "bulk-sup", "valid_from": "2021-01-01T00:00:00Z", "supersedes": old_mem}
+]})
+new_mem = jbody(body)["memories"][0]["id"]
+st, _, body = request("GET", f"/v1/memories/{old_mem}")
+check(jbody(body).get("superseded_by") == new_mem, "batch supersede links old memory")
+bulk_mem_ids.extend([old_mem, new_mem])
+
+st, _, body = request("POST", "/v1/memories/batch-delete", {"ids": bulk_mem_ids})
+bd = jbody(body)
+check(st == 200 and bd.get("deleted") == len(bulk_mem_ids) and len(bd.get("results", [])) == len(bulk_mem_ids), "batch delete memories")
+st, _, body = request("GET", f"/v1/memories/{bulk_mem_ids[0]}")
+check(st == 404 and jbody(body).get("error") == "not_found", "batch deleted memory 404")
+st, _, body = request("POST", "/v1/memories/batch-delete", {"ids": bulk_mem_ids})
+check(st == 404 and jbody(body).get("error") == "not_found", "batch delete missing memory 404")
+
+doc_title_a = f"bulk-doc-a {uuid.uuid4()}"
+doc_title_b = f"bulk-doc-b {uuid.uuid4()}"
+st, _, body = request("POST", "/v1/documents/batch", {"documents": [
+    {"title": doc_title_a, "content": "# One\n\nBulk alpha body.", "valid_from": "2020-01-01T00:00:00Z"},
+    {"title": doc_title_b, "chunks": [{"chunk_no": 0, "text": "bulk beta chunk"}], "valid_from": "2020-01-01T00:00:00Z"},
+]})
+bdc = jbody(body)
+check(st == 201 and bdc.get("count") == 2 and len(bdc.get("documents", [])) == 2, f"batch documents 201 ({st})")
+bdoc_a = bdc["documents"][0]["id"]
+bdoc_b = bdc["documents"][1]["id"]
+check(bdc["documents"][0].get("version") == 1 and len(bdc["documents"][0].get("chunks", [])) >= 1, "batch document detail")
+st, _, body = request("POST", f"/v1/documents/{bdoc_a}/versions/batch", {"versions": [
+    {"content": "# Two\n\nBulk v2 body.", "valid_from": "2025-01-01T00:00:00Z"},
+    {"content": "# Three\n\nBulk v3 body.", "valid_from": "2026-01-01T00:00:00Z"},
+]})
+bv = jbody(body)
+check(st == 201 and bv.get("version") == 3 and bv.get("current_version") == 3 and len(bv.get("versions", [])) == 3, "batch document versions")
+st, _, body = request("GET", f"/v1/documents/{bdoc_a}?version=2")
+check(st == 200 and "Bulk v2" in jbody(body).get("content", ""), "batch version 2 preserved")
+st, _, body = request("GET", f"/v1/documents/{bdoc_a}?as_of=2025-06-01T00:00:00Z")
+check(st == 200 and jbody(body).get("version") == 2, "batch versions as_of selects v2")
+st, _, body = request("POST", f"/v1/documents/{bdoc_a}/versions/batch", {"versions": [
+    {"content": "bad", "valid_from": "2024-01-01T00:00:00Z"}
+]})
+check(st == 409 and jbody(body).get("error") == "superseded", "batch version non-increasing 409")
+st, _, body = request("GET", f"/v1/documents/{bdoc_a}")
+check(jbody(body).get("current_version") == 3, "failed version batch leaves document unchanged")
+st, _, body = request("POST", "/v1/documents/batch-delete", {"ids": [bdoc_a, bdoc_b]})
+check(st == 200 and jbody(body).get("deleted") == 2, "batch delete documents")
+st, _, body = request("GET", f"/v1/documents/{bdoc_a}")
+check(st == 404 and jbody(body).get("error") == "not_found", "batch deleted document 404")
+st, _, body = request("POST", "/v1/documents/batch-delete", {"ids": [bdoc_a]})
+check(st == 404 and jbody(body).get("error") == "not_found", "batch delete missing document 404")
+
+imp_marker = f"import-memory-{uuid.uuid4()}"
+st, _, body = request("POST", "/v1/imports", {"kind": "memories", "memories": [
+    {"text": f"{imp_marker} ok", "source": "import-smoke"},
+    {"text": ""},
+]})
+imp = jbody(body)
+check(st == 202 and imp.get("status") == "queued" and imp.get("total") == 2, f"enqueue memory import ({st})")
+imp_id = imp["id"]
+deadline = time.time() + 15
+imp_done = None
+while time.time() < deadline:
+    st, _, body = request("GET", f"/v1/imports/{imp_id}")
+    cand = jbody(body)
+    if st == 200 and cand and cand.get("status") not in ("queued", "running"):
+        imp_done = cand
+        break
+    time.sleep(0.3)
+check(bool(imp_done) and imp_done.get("processed") == 1 and imp_done.get("failed") == 1, "memory import completes with per-item error")
+check(any(e.get("index") == 1 for e in (imp_done or {}).get("errors", [])), "memory import error index")
+st, _, body = request("GET", "/v1/memories?source=import-smoke&limit=100")
+imported = [m for m in jbody(body).get("memories", []) if imp_marker in m.get("text", "")]
+check(len(imported) == 1, "imported memory visible")
+for m in imported:
+    request("DELETE", f"/v1/memories/{m['id']}")
+
+imp_title = f"import-doc-{uuid.uuid4()}"
+st, _, body = request("POST", "/v1/imports", {"kind": "documents", "documents": [
+    {"title": imp_title, "content": "# Imported\n\nBulk import doc body."},
+    {"title": "bad import", "content": ""},
+]})
+impd = jbody(body)
+check(st == 202 and impd.get("kind") == "documents", f"enqueue document import ({st})")
+idid = impd["id"]
+deadline = time.time() + 15
+impd_done = None
+while time.time() < deadline:
+    st, _, body = request("GET", f"/v1/imports/{idid}")
+    cand = jbody(body)
+    if st == 200 and cand and cand.get("status") not in ("queued", "running"):
+        impd_done = cand
+        break
+    time.sleep(0.3)
+check(bool(impd_done) and impd_done.get("processed") == 1 and impd_done.get("failed") == 1, "document import completes with per-item error")
+st, _, body = request("GET", "/v1/documents?limit=100")
+found_doc = [d["id"] for d in jbody(body).get("documents", []) if d.get("title") == imp_title]
+check(len(found_doc) == 1, "imported document visible")
+for did in found_doc:
+    request("DELETE", f"/v1/documents/{did}")
+st, _, body = request("POST", "/v1/imports", {"kind": "bogus", "memories": [{"text": "x"}]})
+check(st == 400 and jbody(body).get("error") == "validation_error", "import unknown kind rejected")
+st, _, body = request("GET", "/v1/imports/not-a-uuid")
+check(st == 400 and jbody(body).get("error") == "validation_error", "import bad id rejected")
+st, _, body = request("POST", "/v1/memories/batch", {"memories": [{"text": "x", "triple": {"subject": "a", "predicate": "b", "object": "c"}}]})
+check(st == 400 and jbody(body).get("error") == "validation_error", "memory batch item rejects triple field")
+
 # --- MCP discovery + JSON-RPC ---
 
 st, _, body = request("GET", "/mcp")
@@ -372,6 +656,8 @@ info = jbody(body)
 expected_tools = [
     "remember", "query", "get_memory", "list_memories", "forget_memory",
     "create_document", "add_document_version", "get_document", "delete_document",
+    "remember_relations", "query_graph", "forget_relations",
+    "remember_memories", "forget_memories", "create_documents", "add_document_versions",
 ]
 check(st == 200 and info.get("name") == "cue-store", "GET /mcp discovery")
 check(info.get("tools") == expected_tools, "MCP tool names and order")
@@ -407,6 +693,52 @@ check(st == 200 and "memories" in res.get("structuredContent", {}), "MCP query")
 st, res = call("forget_memory", {"id": mcp_mem})
 check(st == 200 and res.get("structuredContent", {}).get("deleted") is True, "MCP forget_memory")
 
+mcp_alice = f"MCP Alice {uuid.uuid4().hex[:8]}"
+st, res = call("remember_relations", {"relations": [
+    {"subject": mcp_alice, "predicate": "likes", "object": "coffee", "source": "mcp-graph"},
+    {"subject": mcp_alice, "predicate": "lives_in", "object": "Berlin", "source": "mcp-graph"},
+]})
+mr = res.get("structuredContent", {})
+check(st == 200 and "isError" not in res and mr.get("count") == 2 and len(mr.get("relations", [])) == 2, "MCP remember_relations")
+mcp_rel_ids = [r["id"] for r in mr.get("relations", [])]
+mcp_alice_id = mr["relations"][0]["subject"]["id"]
+st, res = call("query_graph", {"entity": mcp_alice, "depth": 1, "limit": 10})
+qg = res.get("structuredContent", {})
+check(st == 200 and any(p["memory_id"] in mcp_rel_ids for p in qg.get("paths", [])), "MCP query_graph")
+st, res = call("remember_relations", {"relations": [{"subject": mcp_alice, "predicate": "", "object": "x"}]})
+check(res.get("isError") is True, "MCP remember_relations validation error")
+st, res = call("forget_relations", {"ids": mcp_rel_ids})
+check(st == 200 and res.get("structuredContent", {}).get("deleted") == mcp_rel_ids, "MCP forget_relations")
+st, res = call("forget_relations", {"ids": mcp_rel_ids})
+check(res.get("isError") is True, "MCP forget_relations missing error")
+st, res = call("query_graph", {"entity": {"id": mcp_alice_id}, "depth": 3})
+check(res.get("isError") is True, "MCP query_graph depth validation")
+
+st, res = call("remember_memories", {"memories": [
+    {"text": f"mcp bulk {uuid.uuid4()}", "source": "mcp-bulk"},
+    {"text": f"mcp bulk 2 {uuid.uuid4()}", "source": "mcp-bulk"},
+]})
+mb = res.get("structuredContent", {})
+check(st == 200 and mb.get("count") == 2 and len(mb.get("memories", [])) == 2, "MCP remember_memories")
+mb_ids = [m["id"] for m in mb.get("memories", [])]
+st, res = call("forget_memories", {"ids": mb_ids})
+check(st == 200 and res.get("structuredContent", {}).get("deleted") == 2, "MCP forget_memories")
+st, res = call("remember_memories", {"memories": [{"text": ""}]})
+check(res.get("isError") is True, "MCP remember_memories validation error")
+st, res = call("create_documents", {"documents": [
+    {"title": f"mcp bulk doc {uuid.uuid4()}", "content": "# One\n\nMCP bulk doc.", "valid_from": "2020-01-01T00:00:00Z"}
+]})
+md = res.get("structuredContent", {})
+check(st == 200 and md.get("count") == 1, "MCP create_documents")
+md_id = md["documents"][0]["id"]
+st, res = call("add_document_versions", {"doc_id": md_id, "versions": [
+    {"content": "mcp v2", "valid_from": "2025-01-01T00:00:00Z"},
+    {"content": "mcp v3", "valid_from": "2026-01-01T00:00:00Z"},
+]})
+check(st == 200 and res.get("structuredContent", {}).get("version") == 3, "MCP add_document_versions")
+st, res = call("delete_document", {"doc_id": md_id})
+check(st == 200 and res.get("structuredContent", {}).get("deleted") is True, "MCP delete bulk doc")
+
 st, res = call("create_document", {
     "title": f"mcp doc {uuid.uuid4()}",
     "content": "# One\n\nMCP first version content.\n\n## Two\n\nMore content.",
@@ -434,6 +766,35 @@ if sup.get("id"):
     request("DELETE", f"/v1/memories/{sup['id']}")
 st, _, _ = request("DELETE", f"/v1/memories/{mem_id}")
 check(st == 404 or st == 204, "delete memory idempotence/presence")
+
+# --- API key management (session/dev auth) ---
+
+st, _, body = request("POST", "/v1/api-keys", {
+    "name": "smoke key",
+    "permissions": ["memories:read"],
+    "expires_in_days": 30,
+})
+ak = jbody(body)
+check(st == 201 and ak.get("secret", "").startswith("csk_"), "create API key returns secret once")
+ak_id = ak["api_key"]["id"]
+check(ak["api_key"]["permissions"] == ["memories:read"]
+      and not ak["api_key"]["prefix"].startswith(ak["secret"]),
+      "API key metadata has prefix and scoped permissions")
+st, _, body = request("POST", "/v1/api-keys", {
+    "name": "bad", "permissions": ["memories:read", "memories:read"],
+})
+check(st == 400, "API key duplicate permission rejected")
+st, _, body = request("POST", "/v1/api-keys", {
+    "name": "bad", "permissions": ["memories:read"], "unknown": 1,
+})
+check(st == 400, "API key unknown field rejected")
+st, _, body = request("GET", "/v1/api-keys")
+check(st == 200 and any(k["id"] == ak_id for k in jbody(body).get("api_keys", [])),
+      "list API keys")
+st, _, body = request("DELETE", f"/v1/api-keys/{ak_id}")
+check(st == 200 and jbody(body)["api_key"]["revoked_at"], "revoke API key")
+st, _, _ = request("DELETE", f"/v1/api-keys/{ak_id}")
+check(st == 404, "revoking API key twice returns 404")
 
 # --- Unauthenticated behavior (optional second instance) ---
 

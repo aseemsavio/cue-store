@@ -101,7 +101,8 @@ Manifests live in `deploy/k8s/` with notes in `deploy/k8s/NOTES.md`:
 - `pdb.yaml` (PodDisruptionBudget `minAvailable: 1`)
 
 Replicas are stateless: sessions are EdDSA JWTs verified from `JWT_KEYS` and refresh
-tokens live in Postgres; cleanup/queue work uses Postgres `FOR UPDATE SKIP LOCKED`.
+tokens live in Postgres; cleanup, bulk index outbox, and async import work use Postgres
+`FOR UPDATE SKIP LOCKED` with leases and are safe across replicas and restarts.
 Migrations are forward-only and idempotent, applied by the binary at startup.
 
 ## 5. Postgres: no public port, back it up

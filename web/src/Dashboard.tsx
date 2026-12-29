@@ -47,7 +47,7 @@ export function Dashboard() {
   }, [load])
 
   const cards = [
-    { key: 'relations', label: 'Graph relations', icon: GitBranch, value: stats?.relations },
+    { key: 'relations', label: 'Knowledge graph', icon: GitBranch, value: stats?.relations },
     { key: 'entities', label: 'Entities', icon: Boxes, value: stats?.entities },
     { key: 'vectors', label: 'Vectors', icon: Waypoints, value: stats?.vectors },
     { key: 'documents', label: 'Documents', icon: FileText, value: stats?.documents },
@@ -94,9 +94,6 @@ export function Dashboard() {
               <div className={`metric-value ${loading && !stats ? 'skeleton' : ''}`}>
                 {loading && !stats ? '000' : value(c.value, loading)}
               </div>
-              {c.key === 'documents' && stats && stats.versions > 0 && (
-                <div className="metric-note">{fmt.format(stats.versions)} versions</div>
-              )}
             </article>
           )
         })}

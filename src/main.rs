@@ -12,7 +12,9 @@ mod embed;
 mod entity;
 mod error;
 mod graph;
+mod idempotency;
 mod ids;
+mod imports;
 mod jobs;
 mod jwt;
 mod mcp;
@@ -22,13 +24,15 @@ mod models;
 mod normalize;
 mod oauth;
 mod observability;
+mod outbox;
 mod query;
+mod relations;
 mod vectors;
 mod webauth;
 
 use axum::http::{header, HeaderValue};
 use axum::middleware::{self, Next};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +74,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/stats", get(api::stats_handler))
         .route("/admin/users", get(api::admin_users))
         .route(
+            "/api-keys",
+            get(api::list_api_keys).post(api::create_api_key),
+        )
+        .route("/api-keys/{id}", delete(api::delete_api_key))
+        .route(
             "/memories",
             get(api::list_memories_handler).post(api::create_memory),
         )
@@ -77,9 +86,22 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/memories/{id}",
             get(api::get_memory_handler).delete(api::delete_memory_handler),
         )
+        .route("/memories/batch", post(api::create_memories_batch_handler))
+        .route(
+            "/memories/batch-delete",
+            post(api::delete_memories_batch_handler),
+        )
         .route("/query", post(api::query_handler))
         .route("/documents", get(api::list_documents_handler))
         .route("/documents", post(api::create_document_handler))
+        .route(
+            "/documents/batch",
+            post(api::create_documents_batch_handler),
+        )
+        .route(
+            "/documents/batch-delete",
+            post(api::delete_documents_batch_handler),
+        )
         .route(
             "/documents/{doc_id}",
             get(api::get_document_handler).delete(api::delete_document_handler),
@@ -87,7 +109,32 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/documents/{doc_id}/versions",
             post(api::add_document_version_handler),
-        );
+        )
+        .route(
+            "/documents/{doc_id}/versions/batch",
+            post(api::add_document_versions_batch_handler),
+        )
+        .route("/imports", post(api::create_import_handler))
+        .route("/imports/{id}", get(api::get_import_handler))
+        .route(
+            "/graph/relations",
+            get(api::list_relations_handler).post(api::create_relation_handler),
+        )
+        .route(
+            "/graph/relations/batch",
+            post(api::create_relations_batch_handler),
+        )
+        .route(
+            "/graph/relations/batch-delete",
+            post(api::batch_delete_relations_handler),
+        )
+        .route(
+            "/graph/relations/{id}",
+            delete(api::delete_relation_handler),
+        )
+        .route("/graph/entities", get(api::list_entities_handler))
+        .route("/graph/entities/{id}", get(api::get_entity_handler))
+        .route("/graph/traverse", post(api::traverse_handler));
 
     let auth_routes = Router::new()
         .route("/login", get(webauth::login))
@@ -297,6 +344,8 @@ async fn run() -> Result<(), String> {
     tokio::spawn(api::external_init_loop(state.clone(), shutdown_rx.clone()));
     tokio::spawn(jobs::cleanup_loop(state.clone(), shutdown_rx.clone()));
     tokio::spawn(jobs::purge_loop(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(outbox::outbox_loop(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(imports::import_loop(state.clone(), shutdown_rx.clone()));
 
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

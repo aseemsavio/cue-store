@@ -13,15 +13,21 @@ use uuid::Uuid;
 use crate::auth::{self, AppState, AuthUser, ReadyReport};
 use crate::cursor;
 use crate::documents::{self, DetailOptions};
-use crate::entity;
 use crate::error::ApiError;
 use crate::graph;
+use crate::idempotency::{self, IdempotencyMeta};
+use crate::imports;
 use crate::memories::{self, ListMemoryParams};
 use crate::models::{
-    get_includes, parse_json, parse_time_field, AddVersionRequest, CreateDocumentRequest,
-    CreateMemoryRequest, QueryRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
+    get_includes, parse_json, parse_time_field, AddVersionRequest, AddVersionsBatchRequest,
+    BatchDeleteRelationsRequest, CreateApiKeyRequest, CreateDocumentRequest,
+    CreateDocumentsBatchRequest, CreateImportRequest, CreateMemoriesBatchRequest,
+    CreateMemoryRequest, CreateRelationRequest, CreateRelationsBatchRequest,
+    DeleteDocumentsBatchRequest, DeleteMemoriesBatchRequest, QueryRequest, TraverseRequest,
+    DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
 };
 use crate::query;
+use crate::relations::{self, ListRelationsParams};
 use crate::vectors;
 
 async fn require_user(
@@ -63,61 +69,6 @@ fn csv_param(v: Option<&String>) -> Option<Vec<String>> {
 }
 
 // ---------------- Idempotency ----------------
-
-async fn idempotency_lookup(
-    state: &AppState,
-    tenant_id: &str,
-    key: &str,
-    request_hash: &[u8],
-) -> Result<Option<(StatusCode, Value)>, ApiError> {
-    let row: Option<(Vec<u8>, Option<i32>, Option<Value>)> = sqlx::query_as(
-        "SELECT request_hash, status_code, response FROM idempotency_keys WHERE tenant_id=$1 AND key=$2 AND expires_at > now()",
-    )
-    .bind(tenant_id)
-    .bind(key)
-    .fetch_optional(&state.pool)
-    .await?;
-    if let Some((hash, status_code, response)) = row {
-        if hash.as_slice() != request_hash {
-            return Err(ApiError::IdempotencyMismatch(
-                "idempotency key was already used with a different request".into(),
-            ));
-        }
-        if let (Some(code), Some(body)) = (status_code, response) {
-            let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::CREATED);
-            return Ok(Some((status, body)));
-        }
-    }
-    Ok(None)
-}
-
-async fn idempotency_store(
-    state: &AppState,
-    tenant_id: &str,
-    key: &str,
-    request_hash: &[u8],
-    status: StatusCode,
-    body: &Value,
-) -> Result<(), ApiError> {
-    sqlx::query(
-        r#"INSERT INTO idempotency_keys (tenant_id, key, request_hash, status_code, response, expires_at)
-           VALUES ($1,$2,$3,$4,$5, now() + interval '24 hours')
-           ON CONFLICT (tenant_id, key) DO UPDATE SET
-             request_hash=excluded.request_hash,
-             status_code=excluded.status_code,
-             response=excluded.response,
-             expires_at=excluded.expires_at,
-             created_at=now()"#,
-    )
-    .bind(tenant_id)
-    .bind(key)
-    .bind(request_hash)
-    .bind(status.as_u16() as i32)
-    .bind(body)
-    .execute(&state.pool)
-    .await?;
-    Ok(())
-}
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     match headers.get("idempotency-key") {
@@ -436,15 +387,18 @@ pub async fn stats_handler(
     let user_id = actor.user_id.to_string();
     let row: StatsRow = sqlx::query_as(
         r#"WITH active_memories AS (
-             SELECT kind, predicate, subject_id, object_id
+             SELECT kind
              FROM memories
              WHERE tenant_id=$1 AND user_id=$2
-               AND valid_to IS NULL AND valid_from <= now()
-             UNION ALL
-             SELECT kind, predicate, subject_id, object_id
+               AND predicate IS NULL
+               AND valid_from <= now() AND (valid_to IS NULL OR valid_to > now())
+           ),
+           active_relations AS (
+             SELECT subject_id, object_id
              FROM memories
              WHERE tenant_id=$1 AND user_id=$2
-               AND valid_to IS NOT NULL AND valid_to > now() AND valid_from <= now()
+               AND predicate IS NOT NULL
+               AND valid_from <= now() AND (valid_to IS NULL OR valid_to > now())
            ),
            memory_counts AS (
              SELECT
@@ -453,18 +407,17 @@ pub async fn stats_handler(
                count(*) FILTER (WHERE kind='preference') AS preferences,
                count(*) FILTER (WHERE kind='event') AS events,
                count(*) FILTER (WHERE kind='skill') AS skills,
-               count(*) FILTER (WHERE kind='note') AS notes,
-               count(*) FILTER (WHERE predicate IS NOT NULL) AS relations
+               count(*) FILTER (WHERE kind='note') AS notes
              FROM active_memories
            ),
            scoped_entities AS (
-             SELECT subject_id AS entity_id FROM active_memories WHERE subject_id IS NOT NULL
+             SELECT subject_id AS entity_id FROM active_relations WHERE subject_id IS NOT NULL
              UNION
-             SELECT object_id AS entity_id FROM active_memories WHERE object_id IS NOT NULL
+             SELECT object_id AS entity_id FROM active_relations WHERE object_id IS NOT NULL
            )
            SELECT
              mc.memories, mc.facts, mc.preferences, mc.events, mc.skills, mc.notes,
-             mc.relations,
+             (SELECT count(*) FROM active_relations) AS relations,
              (SELECT count(DISTINCT entity_id) FROM scoped_entities) AS entities,
              (SELECT count(*) FROM documents WHERE tenant_id=$1 AND user_id=$2) AS documents,
              (SELECT count(*) FROM document_versions WHERE tenant_id=$1 AND user_id=$2) AS versions,
@@ -559,6 +512,189 @@ pub async fn admin_users(
     Ok(Json(json!({"users": users})))
 }
 
+// ---------------- API keys (session-only management) ----------------
+
+#[derive(sqlx::FromRow)]
+struct ApiKeyRow {
+    id: Uuid,
+    name: String,
+    prefix: String,
+    permissions: Vec<String>,
+    created_at: OffsetDateTime,
+    last_used_at: Option<OffsetDateTime>,
+    expires_at: Option<OffsetDateTime>,
+    revoked_at: Option<OffsetDateTime>,
+}
+
+fn api_key_json(r: &ApiKeyRow) -> Value {
+    json!({
+        "id": r.id,
+        "name": r.name,
+        "prefix": r.prefix,
+        "permissions": r.permissions,
+        "created_at": crate::ids::rfc3339(r.created_at),
+        "last_used_at": r.last_used_at.map(crate::ids::rfc3339),
+        "expires_at": r.expires_at.map(crate::ids::rfc3339),
+        "revoked_at": r.revoked_at.map(crate::ids::rfc3339),
+    })
+}
+
+fn require_api_key_manager(actor: &AuthUser) -> Result<(), ApiError> {
+    if actor.via != "cookie" && actor.via != "dev" {
+        return Err(ApiError::Forbidden(
+            "API key management requires a user session".into(),
+        ));
+    }
+    if actor.impersonating.is_some() {
+        return Err(ApiError::Forbidden(
+            "cannot manage API keys while impersonating".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn create_api_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    require_api_key_manager(&actor)?;
+    let req: CreateApiKeyRequest = parse_json(&body)?;
+
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::validation(
+            "name must be between 1 and 100 characters",
+        ));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(ApiError::validation("name contains invalid characters"));
+    }
+    if req.permissions.is_empty() {
+        return Err(ApiError::validation(
+            "permissions must contain at least one permission",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for p in &req.permissions {
+        if !auth::is_known_permission(p) {
+            return Err(ApiError::validation(format!("unknown permission: {p}")));
+        }
+        if !actor.can(p) {
+            return Err(ApiError::Forbidden(format!(
+                "cannot grant permission you do not hold: {p}"
+            )));
+        }
+        if !seen.insert(p.as_str()) {
+            return Err(ApiError::validation(format!("duplicate permission: {p}")));
+        }
+    }
+    let expires_at = match req.expires_in_days {
+        None => None,
+        Some(days) if (1..=365).contains(&days) => {
+            Some(OffsetDateTime::now_utc() + time::Duration::days(days))
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "expires_in_days must be between 1 and 365",
+            ))
+        }
+    };
+    let permissions: Vec<String> = auth::ALL_PERMISSIONS
+        .iter()
+        .filter(|p| seen.contains(*p))
+        .map(|p| p.to_string())
+        .collect();
+
+    let key = auth::generate_api_key();
+    let row: ApiKeyRow = sqlx::query_as(
+        r#"INSERT INTO api_keys
+             (id, tenant_id, user_id, name, prefix, key_hash, permissions, expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           RETURNING id, name, prefix, permissions, created_at, last_used_at, expires_at, revoked_at"#,
+    )
+    .bind(key.id)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id)
+    .bind(&name)
+    .bind(&key.prefix)
+    .bind(&key.key_hash)
+    .bind(&permissions)
+    .bind(expires_at)
+    .fetch_one(&state.pool)
+    .await?;
+
+    auth::audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.user_id.to_string(),
+        "api_key.create",
+        Some(&row.id.to_string()),
+        json!({"name": row.name, "permissions": row.permissions}),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"api_key": api_key_json(&row), "secret": key.raw})),
+    )
+        .into_response())
+}
+
+pub async fn list_api_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    require_api_key_manager(&actor)?;
+    let rows: Vec<ApiKeyRow> = sqlx::query_as(
+        r#"SELECT id, name, prefix, permissions, created_at, last_used_at, expires_at, revoked_at
+           FROM api_keys
+           WHERE tenant_id=$1 AND user_id=$2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 200"#,
+    )
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let keys: Vec<Value> = rows.iter().map(api_key_json).collect();
+    Ok(Json(json!({"api_keys": keys})))
+}
+
+pub async fn delete_api_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    require_api_key_manager(&actor)?;
+    let key_id = parse_uuid_param(&id, "id")?;
+    let row: Option<ApiKeyRow> = sqlx::query_as(
+        r#"UPDATE api_keys
+           SET revoked_at=now(), revoked_reason='revoked'
+           WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL
+           RETURNING id, name, prefix, permissions, created_at, last_used_at, expires_at, revoked_at"#,
+    )
+    .bind(key_id)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("API key not found"))?;
+    auth::audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.user_id.to_string(),
+        "api_key.revoke",
+        Some(&row.id.to_string()),
+        json!({}),
+    )
+    .await;
+    Ok(Json(json!({"api_key": api_key_json(&row)})))
+}
+
 pub async fn create_memory(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -572,7 +708,7 @@ pub async fn create_memory(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -590,8 +726,8 @@ pub async fn create_memory(
     .await;
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -614,15 +750,7 @@ pub async fn list_memories_handler(
     let params = parse_query_params(
         &uri,
         &[
-            "kind",
-            "kinds",
-            "predicate",
-            "entity",
-            "source",
-            "as_of",
-            "limit",
-            "cursor",
-            "include",
+            "kind", "kinds", "source", "as_of", "limit", "cursor", "include",
         ],
     )?;
     let kinds = match (
@@ -646,36 +774,6 @@ pub async fn list_memories_handler(
             }
         }
     }
-    let predicate = match params.get("predicate").filter(|s| !s.trim().is_empty()) {
-        Some(p) => Some(entity::canonical_predicate_read(&state.pool, p).await?),
-        None => None,
-    };
-    let mut entity_none = false;
-    let entity_id = match params.get("entity").filter(|s| !s.trim().is_empty()) {
-        Some(raw) => {
-            if let Ok(u) = Uuid::parse_str(raw.trim()) {
-                let found: Option<Uuid> =
-                    sqlx::query_scalar("SELECT id FROM entities WHERE id=$1 AND tenant_id=$2")
-                        .bind(u)
-                        .bind(&actor.tenant_id)
-                        .fetch_optional(&state.pool)
-                        .await?;
-                if found.is_none() {
-                    entity_none = true;
-                }
-                found
-            } else {
-                match entity::resolve_entity(&state.pool, &actor.tenant_id, raw, false).await? {
-                    Some(e) => Some(e.id),
-                    None => {
-                        entity_none = true;
-                        None
-                    }
-                }
-            }
-        }
-        None => None,
-    };
     let source = params
         .get("source")
         .map(|s| s.trim().to_string())
@@ -706,7 +804,6 @@ pub async fn list_memories_handler(
     let default_include = vec![
         "kind",
         "text",
-        "triple",
         "valid",
         "superseded_by",
         "source",
@@ -721,24 +818,18 @@ pub async fn list_memories_handler(
         default_include
     };
 
-    let (rows, has_more) = if entity_none {
-        (Vec::new(), false)
-    } else {
-        memories::list_memories(
-            &state,
-            &actor,
-            &ListMemoryParams {
-                kinds: kinds.map(|v| v.into_iter().map(|k| k.to_lowercase()).collect()),
-                predicate,
-                entity_id,
-                source,
-                as_of,
-                limit,
-                offset,
-            },
-        )
-        .await?
-    };
+    let (rows, has_more) = memories::list_memories(
+        &state,
+        &actor,
+        &ListMemoryParams {
+            kinds: kinds.map(|v| v.into_iter().map(|k| k.to_lowercase()).collect()),
+            source,
+            as_of,
+            limit,
+            offset,
+        },
+    )
+    .await?;
     let mut items = Vec::with_capacity(rows.len());
     for r in &rows {
         let mut v = memories::memory_detail_json(&state, r, &effective_include, as_of).await;
@@ -793,6 +884,495 @@ pub async fn delete_memory_handler(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn idem_meta<'a>(
+    tenant_id: &'a str,
+    key: &'a str,
+    request_hash: &'a [u8],
+    status: StatusCode,
+) -> IdempotencyMeta<'a> {
+    IdempotencyMeta {
+        tenant_id,
+        key,
+        request_hash,
+        status_code: status.as_u16() as i32,
+    }
+}
+
+pub async fn create_memories_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_WRITE)?;
+    let req: CreateMemoriesBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
+        memories::create_memories_batch(&state, &actor, &req.memories, Some(meta)).await?
+    } else {
+        memories::create_memories_batch(&state, &actor, &req.memories, None).await?
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn delete_memories_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_DELETE)?;
+    let req: DeleteMemoriesBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::OK);
+        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, Some(meta)).await?
+    } else {
+        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, None).await?
+    };
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+pub async fn create_documents_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+    let req: CreateDocumentsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
+        documents::create_documents_batch(&state, &actor, &req.documents, Some(meta)).await?
+    } else {
+        documents::create_documents_batch(&state, &actor, &req.documents, None).await?
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn add_document_versions_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_DOCUMENTS_WRITE)?;
+    let doc_id = parse_uuid_param(&doc_id, "document id")?;
+    let req: AddVersionsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
+        documents::add_document_versions_batch(&state, &actor, doc_id, &req.versions, Some(meta))
+            .await?
+    } else {
+        documents::add_document_versions_batch(&state, &actor, doc_id, &req.versions, None).await?
+    };
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn delete_documents_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_DOCUMENTS_DELETE)?;
+    let req: DeleteDocumentsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::OK);
+        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, Some(meta)).await?
+    } else {
+        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, None).await?
+    };
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+pub async fn create_import_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let req: CreateImportRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    let out = if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+        let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::ACCEPTED);
+        imports::enqueue(&state, &actor, &req, Some(meta)).await?
+    } else {
+        imports::enqueue(&state, &actor, &req, None).await?
+    };
+    Ok((StatusCode::ACCEPTED, Json(out)).into_response())
+}
+
+pub async fn get_import_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let id = parse_uuid_param(&id, "import id")?;
+    let out = imports::get_status(&state, &actor, id).await?;
+    Ok(Json(out))
+}
+
+pub async fn create_relation_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_WRITE)?;
+    let req: CreateRelationRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+    }
+    let rows = relations::create_relations(&state, &actor, std::slice::from_ref(&req)).await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| ApiError::Internal("relation create returned no row".into()))?;
+    let out = relations::relation_json(row, OffsetDateTime::now_utc());
+    if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        idempotency::store_pool(
+            &state.pool,
+            &actor.tenant_id,
+            key,
+            &hash,
+            StatusCode::CREATED,
+            &out,
+        )
+        .await?;
+    }
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn create_relations_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_WRITE)?;
+    let req: CreateRelationsBatchRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+    }
+    let rows = relations::create_relations(&state, &actor, &req.relations).await?;
+    let now = OffsetDateTime::now_utc();
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| relations::relation_json(r, now))
+        .collect();
+    let out = json!({"relations": items, "count": items.len()});
+    if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        idempotency::store_pool(
+            &state.pool,
+            &actor.tenant_id,
+            key,
+            &hash,
+            StatusCode::CREATED,
+            &out,
+        )
+        .await?;
+    }
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn list_relations_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_READ)?;
+    let params = parse_query_params(
+        &uri,
+        &[
+            "subject_id",
+            "object_id",
+            "predicate",
+            "source",
+            "as_of",
+            "limit",
+            "cursor",
+        ],
+    )?;
+    let subject_id = params
+        .get("subject_id")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| parse_uuid_param(s, "subject_id"))
+        .transpose()?;
+    let object_id = params
+        .get("object_id")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| parse_uuid_param(s, "object_id"))
+        .transpose()?;
+    let predicate = match params.get("predicate").filter(|s| !s.trim().is_empty()) {
+        Some(p) => Some(crate::entity::canonical_predicate_read(&state.pool, p).await?),
+        None => None,
+    };
+    let source = params
+        .get("source")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let as_of = parse_time_field(params.get("as_of").map(|s| s.as_str()), "as_of")?
+        .unwrap_or_else(OffsetDateTime::now_utc);
+    let limit = match params.get("limit") {
+        None => 50usize,
+        Some(s) => {
+            let n = s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ApiError::validation("limit must be a positive integer"))?;
+            if n == 0 || n > 100 {
+                return Err(ApiError::validation("limit must be between 1 and 100"));
+            }
+            n
+        }
+    };
+    let offset = cursor::offset_from_cursor(
+        &state.config.cursor_hmac_secret,
+        params.get("cursor").map(|s| s.as_str()),
+    )?;
+    let (rows, has_more) = relations::list_relations(
+        &state,
+        &actor,
+        &ListRelationsParams {
+            subject_id,
+            object_id,
+            predicate,
+            source,
+            as_of,
+            limit,
+            offset,
+        },
+    )
+    .await?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| relations::relation_json(r, as_of))
+        .collect();
+    let next_cursor = if has_more {
+        Some(cursor::cursor_for_offset(
+            &state.config.cursor_hmac_secret,
+            offset + items.len(),
+        ))
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({"relations": items, "next_cursor": next_cursor}),
+    ))
+}
+
+pub async fn delete_relation_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_DELETE)?;
+    let id = parse_uuid_param(&id, "relation id")?;
+    relations::delete_relations(&state, &actor, &[id]).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub async fn batch_delete_relations_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_DELETE)?;
+    let req: BatchDeleteRelationsRequest = parse_json(&body)?;
+    let idem = idempotency_key(&headers)?;
+    if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        if let Some((status, body)) =
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
+        {
+            return Ok(replay_response(status, body));
+        }
+    }
+    let deleted = relations::delete_relations(&state, &actor, &req.ids).await?;
+    let results: Vec<Value> = req
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| json!({"index": i, "id": id, "status": "deleted"}))
+        .collect();
+    let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let out = json!({"results": results, "batch_id": batch_id, "deleted": deleted.len()});
+    if let Some(key) = &idem {
+        let hash = cursor::body_hash(&body);
+        idempotency::store_pool(
+            &state.pool,
+            &actor.tenant_id,
+            key,
+            &hash,
+            StatusCode::OK,
+            &out,
+        )
+        .await?;
+    }
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+pub async fn list_entities_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_READ)?;
+    let params = parse_query_params(&uri, &["q", "type", "limit", "cursor"])?;
+    let q = params
+        .get("q")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(q) = &q {
+        if q.chars().count() > 200 {
+            return Err(ApiError::validation("q is too long"));
+        }
+    }
+    let entity_type = params
+        .get("type")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let limit = match params.get("limit") {
+        None => 50usize,
+        Some(s) => {
+            let n = s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ApiError::validation("limit must be a positive integer"))?;
+            if n == 0 || n > 100 {
+                return Err(ApiError::validation("limit must be between 1 and 100"));
+            }
+            n
+        }
+    };
+    let offset = cursor::offset_from_cursor(
+        &state.config.cursor_hmac_secret,
+        params.get("cursor").map(|s| s.as_str()),
+    )?;
+    let (rows, has_more) = relations::list_entities(
+        &state,
+        &actor.tenant_id,
+        q.as_deref(),
+        entity_type.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
+    let items: Vec<Value> = rows.iter().map(relations::entity_json).collect();
+    let next_cursor = if has_more {
+        Some(cursor::cursor_for_offset(
+            &state.config.cursor_hmac_secret,
+            offset + items.len(),
+        ))
+    } else {
+        None
+    };
+    Ok(Json(json!({"entities": items, "next_cursor": next_cursor})))
+}
+
+pub async fn get_entity_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_READ)?;
+    let id = parse_uuid_param(&id, "entity id")?;
+    let params = parse_query_params(&uri, &["as_of", "limit"])?;
+    let as_of = parse_time_field(params.get("as_of").map(|s| s.as_str()), "as_of")?
+        .unwrap_or_else(OffsetDateTime::now_utc);
+    let limit = match params.get("limit") {
+        None => 50usize,
+        Some(s) => {
+            let n = s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ApiError::validation("limit must be a positive integer"))?;
+            if n == 0 || n > 100 {
+                return Err(ApiError::validation("limit must be between 1 and 100"));
+            }
+            n
+        }
+    };
+    let out = relations::get_entity_detail(&state, &actor, id, as_of, limit).await?;
+    Ok(Json(out))
+}
+
+pub async fn traverse_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    actor.require(auth::PERM_MEMORIES_READ)?;
+    let req: TraverseRequest = parse_json(&body)?;
+    let out = relations::traverse_relations(&state, &actor, &req).await?;
+    Ok(Json(out))
+}
+
 pub async fn query_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -844,7 +1424,7 @@ pub async fn create_document_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -853,8 +1433,8 @@ pub async fn create_document_handler(
     let out = create_document_response(&state, &actor, doc.id).await?;
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -880,7 +1460,7 @@ pub async fn add_document_version_handler(
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
-            idempotency_lookup(&state, &actor.tenant_id, key, &hash).await?
+            idempotency::lookup(&state.pool, &actor.tenant_id, key, &hash).await?
         {
             return Ok(replay_response(status, body));
         }
@@ -900,8 +1480,8 @@ pub async fn add_document_version_handler(
     .await?;
     if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
-        idempotency_store(
-            &state,
+        idempotency::store_pool(
+            &state.pool,
             &actor.tenant_id,
             key,
             &hash,
@@ -1327,8 +1907,6 @@ pub async fn mcp_list_memories(
     actor: &AuthUser,
     params: &HashMap<String, String>,
 ) -> Result<Value, ApiError> {
-    // Reuse list_memories_handler semantics through a synthetic URI is awkward;
-    // implement directly with the same validation.
     actor.require(auth::PERM_MEMORIES_READ)?;
     let kinds = csv_param(params.get("kinds")).or_else(|| csv_param(params.get("kind")));
     if let Some(ks) = &kinds {
@@ -1338,36 +1916,6 @@ pub async fn mcp_list_memories(
             }
         }
     }
-    let predicate = match params.get("predicate").filter(|s| !s.trim().is_empty()) {
-        Some(p) => Some(entity::canonical_predicate_read(&state.pool, p).await?),
-        None => None,
-    };
-    let mut entity_none = false;
-    let entity_id = match params.get("entity").filter(|s| !s.trim().is_empty()) {
-        Some(raw) => {
-            if let Ok(u) = Uuid::parse_str(raw.trim()) {
-                let found: Option<Uuid> =
-                    sqlx::query_scalar("SELECT id FROM entities WHERE id=$1 AND tenant_id=$2")
-                        .bind(u)
-                        .bind(&actor.tenant_id)
-                        .fetch_optional(&state.pool)
-                        .await?;
-                if found.is_none() {
-                    entity_none = true;
-                }
-                found
-            } else {
-                match entity::resolve_entity(&state.pool, &actor.tenant_id, raw, false).await? {
-                    Some(e) => Some(e.id),
-                    None => {
-                        entity_none = true;
-                        None
-                    }
-                }
-            }
-        }
-        None => None,
-    };
     let source = params
         .get("source")
         .map(|s| s.trim().to_string())
@@ -1394,7 +1942,6 @@ pub async fn mcp_list_memories(
     let default_include = vec![
         "kind",
         "text",
-        "triple",
         "valid",
         "superseded_by",
         "source",
@@ -1407,24 +1954,18 @@ pub async fn mcp_list_memories(
         None => default_include,
         Some(s) => get_includes(Some(s.as_str()), MEMORY_GET_INCLUDES)?,
     };
-    let (rows, has_more) = if entity_none {
-        (Vec::new(), false)
-    } else {
-        memories::list_memories(
-            state,
-            actor,
-            &ListMemoryParams {
-                kinds: kinds.map(|v| v.into_iter().map(|k| k.to_lowercase()).collect()),
-                predicate,
-                entity_id,
-                source,
-                as_of,
-                limit,
-                offset,
-            },
-        )
-        .await?
-    };
+    let (rows, has_more) = memories::list_memories(
+        state,
+        actor,
+        &ListMemoryParams {
+            kinds: kinds.map(|v| v.into_iter().map(|k| k.to_lowercase()).collect()),
+            source,
+            as_of,
+            limit,
+            offset,
+        },
+    )
+    .await?;
     let mut items = Vec::with_capacity(rows.len());
     for r in &rows {
         items.push(memories::memory_detail_json(state, r, &include, as_of).await);

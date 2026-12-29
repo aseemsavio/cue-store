@@ -312,8 +312,10 @@ pub fn pkce_challenge(verifier: &str) -> String {
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
+    constant_time_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     let mut diff = (a.len() ^ b.len()) as u8;
     let n = a.len().max(b.len());
     for i in 0..n {
@@ -322,6 +324,127 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub const API_KEY_FORMAT_PREFIX: &str = "csk_";
+
+/// Extract the key id from a presented `csk_<id>_<secret>` credential.
+pub fn parse_api_key_id(raw: &str) -> Option<Uuid> {
+    let rest = raw.strip_prefix(API_KEY_FORMAT_PREFIX)?;
+    let (id_part, secret) = rest.split_once('_')?;
+    if id_part.len() != 32 || secret.len() < 32 {
+        return None;
+    }
+    Uuid::parse_str(id_part).ok()
+}
+
+pub struct NewApiKey {
+    pub raw: String,
+    pub prefix: String,
+    pub key_hash: Vec<u8>,
+    pub id: Uuid,
+}
+
+pub fn generate_api_key() -> NewApiKey {
+    let id = new_id();
+    let id_simple = id.simple().to_string();
+    let secret = random_token();
+    let raw = format!("{API_KEY_FORMAT_PREFIX}{id_simple}_{secret}");
+    let prefix = format!("{API_KEY_FORMAT_PREFIX}{id_simple}");
+    let key_hash = token_hash(&raw);
+    NewApiKey {
+        raw,
+        prefix,
+        key_hash,
+        id,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ApiKeyAuthRow {
+    id: Uuid,
+    key_hash: Vec<u8>,
+    permissions: Vec<String>,
+    expires_at: Option<time::OffsetDateTime>,
+    revoked_at: Option<time::OffsetDateTime>,
+    tenant_id: String,
+    user_id: Uuid,
+    oidc_sub: String,
+    email: String,
+    display_name: Option<String>,
+    user_tenant_id: String,
+}
+
+async fn authenticate_api_key(state: &AppState, raw: &str) -> Result<AuthUser, ApiError> {
+    let fail = |reason: &'static str| {
+        state
+            .metrics
+            .inc("auth_failures_total", &[("reason", reason)]);
+        ApiError::Unauthenticated("invalid API key".into())
+    };
+    let key_id = parse_api_key_id(raw).ok_or_else(|| fail("invalid_api_key"))?;
+    let row: Option<ApiKeyAuthRow> = sqlx::query_as(
+        r#"SELECT k.id, k.key_hash, k.permissions, k.expires_at, k.revoked_at,
+                  k.tenant_id, k.user_id,
+                  u.oidc_sub, u.email, u.display_name, u.tenant_id AS user_tenant_id
+           FROM api_keys k
+           JOIN users u ON u.id = k.user_id
+           WHERE k.id = $1"#,
+    )
+    .bind(key_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let row = match row {
+        Some(r) => r,
+        None => return Err(fail("invalid_api_key")),
+    };
+    let presented_hash = token_hash(raw);
+    if !constant_time_eq_bytes(&presented_hash, &row.key_hash) {
+        return Err(fail("invalid_api_key"));
+    }
+    if row.revoked_at.is_some() {
+        return Err(fail("revoked_api_key"));
+    }
+    if let Some(expires_at) = row.expires_at {
+        if expires_at <= time::OffsetDateTime::now_utc() {
+            return Err(fail("expired_api_key"));
+        }
+    }
+    if row.tenant_id != row.user_tenant_id {
+        return Err(fail("tenant_mismatch"));
+    }
+
+    // Best-effort, throttled usage timestamp; never on the request path.
+    let pool = state.pool.clone();
+    let used_id = row.id;
+    tokio::spawn(async move {
+        let _ = sqlx::query(
+            "UPDATE api_keys SET last_used_at=now()
+             WHERE id=$1 AND (last_used_at IS NULL OR last_used_at < now() - interval '60 seconds')",
+        )
+        .bind(used_id)
+        .execute(&pool)
+        .await;
+    });
+
+    // API keys are never admin and never inherit impersonation.
+    let permissions = permissions_from_values(&row.permissions, false);
+    Ok(AuthUser {
+        actor_id: row.user_id,
+        actor_email: row.email.clone(),
+        user_id: row.user_id,
+        oidc_sub: row.oidc_sub,
+        email: row.email,
+        display_name: row.display_name,
+        tenant_id: row.tenant_id,
+        is_admin: false,
+        can_impersonate: false,
+        impersonating: None,
+        permissions,
+        via: "api_key".into(),
+        sid: None,
+        agent: None,
+    })
 }
 
 pub fn parse_cookies(headers: &HeaderMap) -> HashMap<String, String> {
@@ -1217,6 +1340,11 @@ pub async fn authenticate(
     }
 
     if let Some(token) = get_bearer(headers) {
+        // 0) Machine API keys (csk_...), hashed and stored in Postgres.
+        if token.starts_with(API_KEY_FORMAT_PREFIX) {
+            return authenticate_api_key(state, &token).await;
+        }
+
         // 1) Our bridge access token (OAuth 2.1 for /mcp).
         if let Some(c) = verify_bridge_token(state, &token) {
             let row: Option<(Uuid, String, String, Option<String>, bool, String)> = sqlx::query_as(
@@ -1683,5 +1811,19 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn api_key_generation_and_parsing() {
+        let k = generate_api_key();
+        assert!(k.raw.starts_with("csk_"));
+        assert!(k.prefix.starts_with("csk_"));
+        assert_eq!(parse_api_key_id(&k.raw), Some(k.id));
+        assert_eq!(k.key_hash, token_hash(&k.raw));
+        assert!(!k
+            .prefix
+            .contains(k.raw.split_once('_').map(|x| x.1).unwrap_or("")));
+        assert!(parse_api_key_id("csk_bad_secret").is_none());
+        assert!(parse_api_key_id("nope").is_none());
     }
 }

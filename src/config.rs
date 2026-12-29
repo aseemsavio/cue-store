@@ -73,6 +73,7 @@ pub struct Config {
     pub max_chunk_bytes: usize,
     pub max_query_limit: usize,
     pub rrf_k: f64,
+    pub query_min_score: f32,
     pub default_token_budget: usize,
     pub embed_batch: usize,
 
@@ -141,6 +142,7 @@ impl Config {
         let max_chunk_bytes = parse_num::<usize>("MAX_CHUNK_BYTES", 32768)?;
         let max_query_limit = parse_num::<usize>("MAX_QUERY_LIMIT", 100)?;
         let rrf_k = parse_num::<f64>("RRF_K", 60.0)?;
+        let query_min_score = parse_num::<f32>("QUERY_MIN_SCORE", 0.55)?;
         let default_token_budget = parse_num::<usize>("DEFAULT_TOKEN_BUDGET", 800)?;
         let embed_batch = parse_num::<usize>("EMBED_BATCH", 64)?;
 
@@ -170,6 +172,9 @@ impl Config {
         }
         if max_query_limit == 0 {
             return Err("MAX_QUERY_LIMIT must be > 0".into());
+        }
+        if !query_min_score.is_finite() || !(0.0..=1.0).contains(&query_min_score) {
+            return Err("QUERY_MIN_SCORE must be between 0 and 1".into());
         }
 
         let admin_roles_raw = env_or("OIDC_ADMIN_ROLES", "admin");
@@ -253,6 +258,7 @@ impl Config {
             max_chunk_bytes,
             max_query_limit,
             rrf_k,
+            query_min_score,
             default_token_budget,
             embed_batch,
             log_format: env_or("LOG_FORMAT", "json").to_lowercase(),
@@ -415,6 +421,7 @@ mod tests {
             max_chunk_bytes: 32768,
             max_query_limit: 100,
             rrf_k: 60.0,
+            query_min_score: 0.55,
             default_token_budget: 800,
             embed_batch: 64,
             log_format: "json".into(),

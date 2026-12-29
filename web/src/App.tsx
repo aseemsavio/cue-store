@@ -1,16 +1,33 @@
-import { useCallback, useEffect, useState } from 'react'
-import { ExternalLink, Eye, Github, LogOut, Moon, Sun, User as UserIcon, Users } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import {
+  Database,
+  ExternalLink,
+  Eye,
+  Github,
+  LogOut,
+  Moon,
+  Network,
+  Sun,
+  User as UserIcon,
+  Users,
+} from 'lucide-react'
 import { ApiError, IMPERSONATE_KEY, api, type Whoami } from './api'
 import { Login } from './Login'
 import { Dashboard } from './Dashboard'
 import { Admin } from './Admin'
+import { Search as SearchPage } from './Search'
+import { Graph as GraphPage } from './Graph'
 import { Logo } from './Logo'
 
-type Page = 'dashboard' | 'admin'
+type Page = 'storage' | 'search' | 'admin' | 'graph'
 type Theme = 'dark' | 'light'
 
 function pageFromPath(path: string): Page {
-  return path.startsWith('/admin') ? 'admin' : 'dashboard'
+  if (path.startsWith('/admin')) return 'admin'
+  if (path.startsWith('/storage')) return 'storage'
+  if (path.startsWith('/graph')) return 'graph'
+  return 'search'
 }
 
 function currentTheme(): Theme {
@@ -21,19 +38,18 @@ export default function App() {
   const [user, setUser] = useState<Whoami | null>(null)
   const [loading, setLoading] = useState(true)
   const [authError, setAuthError] = useState('')
-  const [path, setPath] = useState(() => window.location.pathname)
   const [menuOpen, setMenuOpen] = useState(false)
   const [theme, setTheme] = useState<Theme>(currentTheme)
   const [version, setVersion] = useState('')
   const [repo, setRepo] = useState('https://github.com/aseemsavio/cue-store')
+  const location = useLocation()
+  const navigate = useNavigate()
+  const page = pageFromPath(location.pathname)
 
-  const go = useCallback((to: string) => {
-    if (to !== window.location.pathname + window.location.search) {
-      window.history.pushState({}, '', to)
-    }
-    setPath(window.location.pathname)
+  const go = (to: string) => {
+    navigate(to)
     setMenuOpen(false)
-  }, [])
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -45,15 +61,6 @@ export default function App() {
       // The theme still applies for this page view if storage is unavailable.
     }
   }, [theme])
-
-  useEffect(() => {
-    const onPop = () => {
-      setPath(window.location.pathname)
-      setMenuOpen(false)
-    }
-    window.addEventListener('popstate', onPop)
-    return () => window.removeEventListener('popstate', onPop)
-  }, [])
 
   useEffect(() => {
     let live = true
@@ -83,8 +90,15 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    document.title = pageFromPath(path) === 'admin' ? 'Users · Cue Store' : 'Cue Store'
-  }, [path])
+    document.title =
+      page === 'admin'
+        ? 'Users · Cue Store'
+        : page === 'storage'
+          ? 'Storage · Cue Store'
+          : page === 'graph'
+            ? 'Graph · Cue Store'
+            : 'Search · Cue Store'
+  }, [page])
 
   useEffect(() => {
     if (!user) return
@@ -103,19 +117,32 @@ export default function App() {
   }, [user])
 
   useEffect(() => {
-    if (user && pageFromPath(path) === 'admin' && !user.is_admin) {
-      window.history.replaceState({}, '', '/')
-      setPath('/')
+    if (user && page === 'admin' && !user.is_admin) {
+      navigate('/', { replace: true })
     }
-  }, [user, path])
+  }, [user, page, navigate])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMenuOpen(false)
+      if (page === 'search' || page === 'graph') return
+      const target = e.target as HTMLElement | null
+      const typing =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable === true
+      const isShortcut = e.key === '/' && !typing
+      const isCommandK = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k'
+      if (isShortcut || isCommandK) {
+        e.preventDefault()
+        setMenuOpen(false)
+        navigate('/', { state: { focusSearch: true } })
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [page, navigate])
 
   const logout = async () => {
     setMenuOpen(false)
@@ -137,7 +164,6 @@ export default function App() {
   if (loading) return <div className="loading">Loading</div>
   if (!user) return <Login authError={authError} />
 
-  const page = pageFromPath(path)
   const impersonating = user.impersonating
 
   return (
@@ -158,6 +184,16 @@ export default function App() {
           <span className="lbl">Cue Store</span>
         </a>
         <div className="spacer" />
+        <button
+          className={`iconbtn ${page === 'graph' ? 'on' : ''}`}
+          type="button"
+          aria-label="Knowledge graph"
+          aria-current={page === 'graph' ? 'page' : undefined}
+          title="Knowledge graph"
+          onClick={() => go('/graph')}
+        >
+          <Network size={18} />
+        </button>
         <button
           className="theme-toggle"
           type="button"
@@ -191,14 +227,15 @@ export default function App() {
                   <b>{impersonating ? impersonating.target_email : user.display_name || user.email}</b>
                   <span>{impersonating ? `via ${impersonating.actor_email}` : user.email}</span>
                 </div>
+                <button type="button" onClick={() => go('/storage')}>
+                  <Database size={15} /> Storage
+                </button>
                 {user.is_admin && (
-                  <>
-                    <button type="button" onClick={() => go('/admin')}>
-                      <Users size={15} /> Users
-                    </button>
-                    <div className="menu-sep" />
-                  </>
+                  <button type="button" onClick={() => go('/admin')}>
+                    <Users size={15} /> Users
+                  </button>
                 )}
+                <div className="menu-sep" />
                 <button type="button" onClick={logout}>
                   <LogOut size={15} /> Sign out
                 </button>
@@ -233,7 +270,18 @@ export default function App() {
         </div>
       )}
 
-      <main>{page === 'admin' && user.is_admin ? <Admin user={user} /> : <Dashboard />}</main>
+      <main>
+        <Routes>
+          <Route path="/" element={<SearchPage user={user} />} />
+          <Route path="/graph" element={<GraphPage user={user} />} />
+          <Route path="/storage" element={<Dashboard />} />
+          <Route
+            path="/admin/*"
+            element={user.is_admin ? <Admin user={user} /> : <Navigate to="/" replace />}
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </main>
     </div>
   )
 }

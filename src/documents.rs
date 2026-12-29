@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use sqlx::{Postgres, Transaction};
+use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -8,10 +9,16 @@ use crate::cleanup;
 use crate::db::safe_sql;
 use crate::embed::sparse_bm25;
 use crate::error::ApiError;
+use crate::idempotency::{self, IdempotencyMeta};
 use crate::ids::{new_id, rfc3339};
 use crate::models::{AddVersionRequest, CreateDocumentRequest, DOCUMENT_GET_INCLUDES};
 use crate::normalize::{chunk_markdown, ParsedChunk};
+use crate::outbox;
 use crate::vectors::{self, PointInput, FAR_FUTURE_TS};
+
+pub const MAX_DOCUMENT_BATCH: usize = 25;
+pub const MAX_VERSION_BATCH: usize = 25;
+pub const MAX_BATCH_CHUNKS: usize = 500;
 
 pub const DOC_COLS: &str = "id, tenant_id, user_id, current_version, created_at";
 pub const VERSION_COLS: &str = "id, doc_id, tenant_id, user_id, version, title, mime, content, sha256, valid_from, valid_to, created_at";
@@ -697,6 +704,655 @@ pub async fn add_document_version(
     )
     .await;
     Ok((new_doc, new_version))
+}
+
+fn parse_valid_from(raw: Option<&str>) -> Result<Option<OffsetDateTime>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => crate::ids::parse_rfc3339(s)
+            .map(Some)
+            .ok_or_else(|| ApiError::validation("valid_from must be an RFC 3339 timestamp")),
+        None => Ok(None),
+    }
+}
+
+pub async fn ensure_embedding_available(
+    state: &AppState,
+    texts: &[String],
+) -> Result<(), ApiError> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let vecs = state.embedder.embed_batched(texts).await.map_err(|e| {
+        state
+            .metrics
+            .inc("indexing_failures_total", &[("store", "embedder")]);
+        tracing::warn!(error = %e, "embedding failed during document batch");
+        ApiError::IndexingUnavailable("embedding service unavailable".into())
+    })?;
+    if vecs.len() != texts.len() || vecs.iter().any(|v| v.len() != state.config.embedding_dim) {
+        return Err(ApiError::IndexingUnavailable(
+            "embedding response shape mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub struct PreparedDocCreate {
+    pub doc: DocumentRow,
+    pub version: VersionRow,
+    pub chunks: Vec<ChunkRow>,
+}
+
+pub fn prepare_document_create(
+    state: &AppState,
+    actor: &AuthUser,
+    req: &CreateDocumentRequest,
+    now: OffsetDateTime,
+) -> Result<PreparedDocCreate, ApiError> {
+    let title = validate_title(&req.title)?;
+    let mime = validate_mime(req.mime.as_deref())?;
+    let input = build_doc_input(req.content.as_deref(), req.chunks.as_deref(), state)?;
+    let valid_from = parse_valid_from(req.valid_from.as_deref())?.unwrap_or(now);
+    let doc_id = new_id();
+    let version_id = new_id();
+    let doc = DocumentRow {
+        id: doc_id,
+        tenant_id: actor.tenant_id.clone(),
+        user_id: actor.user_id.to_string(),
+        current_version: 1,
+        created_at: now,
+    };
+    let version = VersionRow {
+        id: version_id,
+        doc_id,
+        tenant_id: actor.tenant_id.clone(),
+        user_id: actor.user_id.to_string(),
+        version: 1,
+        title,
+        mime,
+        sha256: sha256_bytes(input.content.as_bytes()),
+        content: input.content,
+        valid_from,
+        valid_to: None,
+        created_at: now,
+    };
+    let chunks: Vec<ChunkRow> = input
+        .chunks
+        .into_iter()
+        .map(|spec| ChunkRow {
+            id: new_id(),
+            doc_version_id: version_id,
+            tenant_id: actor.tenant_id.clone(),
+            chunk_no: spec.chunk_no,
+            section: spec.section,
+            text: spec.text,
+            sha256: spec.sha256,
+        })
+        .collect();
+    Ok(PreparedDocCreate {
+        doc,
+        version,
+        chunks,
+    })
+}
+
+fn version_summary(v: &VersionRow, current_version: i32) -> Value {
+    json!({
+        "id": v.id,
+        "version": v.version,
+        "title": v.title,
+        "mime": v.mime,
+        "valid_from": rfc3339(v.valid_from),
+        "valid_to": v.valid_to.map(rfc3339),
+        "created_at": rfc3339(v.created_at),
+        "current": v.version == current_version,
+    })
+}
+
+fn chunks_summary(chunks: &[ChunkRow]) -> Vec<Value> {
+    chunks
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "chunk_no": c.chunk_no,
+                "section": c.section,
+                "text": c.text,
+                "sha256": hex::encode(&c.sha256),
+            })
+        })
+        .collect()
+}
+
+fn document_detail_json(
+    doc: &DocumentRow,
+    version: &VersionRow,
+    chunks: &[ChunkRow],
+    versions: &[VersionRow],
+    as_of: OffsetDateTime,
+) -> Value {
+    let is_valid =
+        version.valid_from <= as_of && version.valid_to.map(|t| as_of < t).unwrap_or(true);
+    json!({
+        "id": doc.id,
+        "title": version.title,
+        "mime": version.mime,
+        "current_version": doc.current_version,
+        "version": version.version,
+        "status": if version.version == doc.current_version { "current" } else { "historical" },
+        "valid": {
+            "from": rfc3339(version.valid_from),
+            "to": version.valid_to.map(rfc3339),
+            "as_of": rfc3339(as_of),
+            "is_valid": is_valid,
+        },
+        "content": version.content,
+        "chunks": chunks_summary(chunks),
+        "versions": versions.iter().map(|v| version_summary(v, doc.current_version)).collect::<Vec<_>>(),
+    })
+}
+
+pub fn prepared_document_detail(p: &PreparedDocCreate, as_of: OffsetDateTime) -> Value {
+    document_detail_json(
+        &p.doc,
+        &p.version,
+        &p.chunks,
+        std::slice::from_ref(&p.version),
+        as_of,
+    )
+}
+
+pub async fn insert_prepared_documents_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    prepared: &[PreparedDocCreate],
+) -> Result<(), ApiError> {
+    for p in prepared {
+        sqlx::query(
+            "INSERT INTO documents (id, tenant_id, user_id, current_version, created_at) VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(p.doc.id)
+        .bind(&p.doc.tenant_id)
+        .bind(&p.doc.user_id)
+        .bind(p.doc.current_version)
+        .bind(p.doc.created_at)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO document_versions (id, doc_id, tenant_id, user_id, version, title, mime, content, sha256, valid_from, valid_to, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        )
+        .bind(p.version.id)
+        .bind(p.version.doc_id)
+        .bind(&p.version.tenant_id)
+        .bind(&p.version.user_id)
+        .bind(p.version.version)
+        .bind(&p.version.title)
+        .bind(&p.version.mime)
+        .bind(&p.version.content)
+        .bind(&p.version.sha256)
+        .bind(p.version.valid_from)
+        .bind(p.version.valid_to)
+        .bind(p.version.created_at)
+        .execute(&mut **tx)
+        .await?;
+        for c in &p.chunks {
+            sqlx::query(
+                "INSERT INTO chunks (id, doc_version_id, tenant_id, chunk_no, section, text, sha256) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            )
+            .bind(c.id)
+            .bind(c.doc_version_id)
+            .bind(&c.tenant_id)
+            .bind(c.chunk_no)
+            .bind(&c.section)
+            .bind(&c.text)
+            .bind(&c.sha256)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn enqueue_document_upsert_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    version_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    outbox::enqueue_tx(
+        tx,
+        tenant_id,
+        "qdrant",
+        "documents.upsert",
+        json!({"version_ids": version_ids.iter().map(|u| u.to_string()).collect::<Vec<_>>()}),
+    )
+    .await
+}
+
+/// Create a bounded batch of documents atomically. Postgres rows, the
+/// idempotency record, and Qdrant outbox entries commit in one transaction.
+pub async fn create_documents_batch(
+    state: &AppState,
+    actor: &AuthUser,
+    reqs: &[CreateDocumentRequest],
+    idem: Option<IdempotencyMeta<'_>>,
+) -> Result<Value, ApiError> {
+    if reqs.is_empty() {
+        return Err(ApiError::validation("documents must not be empty"));
+    }
+    if reqs.len() > MAX_DOCUMENT_BATCH {
+        return Err(ApiError::validation(format!(
+            "documents must not exceed {MAX_DOCUMENT_BATCH} items"
+        )));
+    }
+    let now = OffsetDateTime::now_utc();
+    let mut prepared = Vec::with_capacity(reqs.len());
+    let mut texts = Vec::new();
+    for req in reqs {
+        let p = prepare_document_create(state, actor, req, now)?;
+        texts.extend(p.chunks.iter().map(|c| c.text.clone()));
+        prepared.push(p);
+    }
+    if texts.len() > MAX_BATCH_CHUNKS {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "batch exceeds MAX_BATCH_CHUNKS ({MAX_BATCH_CHUNKS})"
+        )));
+    }
+    ensure_embedding_available(state, &texts).await?;
+
+    let items: Vec<Value> = prepared
+        .iter()
+        .map(|p| prepared_document_detail(p, now))
+        .collect();
+    let response = json!({"documents": items, "count": items.len()});
+    let all_versions: Vec<Uuid> = prepared.iter().map(|p| p.version.id).collect();
+
+    let mut tx = state.pool.begin().await?;
+    insert_prepared_documents_tx(&mut tx, &prepared).await?;
+    enqueue_document_upsert_tx(&mut tx, &actor.tenant_id, &all_versions).await?;
+    if let Some(meta) = &idem {
+        idempotency::store_tx(&mut tx, meta, &response).await?;
+    }
+    tx.commit().await?;
+
+    for _ in &prepared {
+        state.metrics.inc("documents_created_total", &[]);
+    }
+    audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.actor_email,
+        "document.batch_create",
+        None,
+        json!({"count": prepared.len(), "user_id": actor.user_id}),
+    )
+    .await;
+    Ok(response)
+}
+
+/// Add one or more versions to a document atomically. Versions are applied in
+/// request order and must have strictly increasing `valid_from`.
+pub async fn add_document_versions_batch(
+    state: &AppState,
+    actor: &AuthUser,
+    doc_id: Uuid,
+    reqs: &[AddVersionRequest],
+    idem: Option<IdempotencyMeta<'_>>,
+) -> Result<Value, ApiError> {
+    if reqs.is_empty() {
+        return Err(ApiError::validation("versions must not be empty"));
+    }
+    if reqs.len() > MAX_VERSION_BATCH {
+        return Err(ApiError::validation(format!(
+            "versions must not exceed {MAX_VERSION_BATCH} items"
+        )));
+    }
+    let doc: Option<DocumentRow> = sqlx::query_as(safe_sql(format!(
+        "SELECT {DOC_COLS} FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3"
+    )))
+    .bind(doc_id)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id.to_string())
+    .fetch_optional(&state.pool)
+    .await?;
+    let doc = doc.ok_or_else(|| ApiError::not_found("document not found"))?;
+    let existing: Vec<VersionRow> = sqlx::query_as(safe_sql(format!(
+        "SELECT {VERSION_COLS} FROM document_versions WHERE doc_id=$1 AND tenant_id=$2 ORDER BY version ASC"
+    )))
+    .bind(doc_id)
+    .bind(&actor.tenant_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let current: VersionRow = existing
+        .iter()
+        .find(|v| v.version == doc.current_version)
+        .cloned()
+        .ok_or_else(|| ApiError::Internal("current version missing".into()))?;
+
+    let now = OffsetDateTime::now_utc();
+    let mut prepared_versions: Vec<(VersionRow, Vec<ChunkRow>)> = Vec::new();
+    let mut all_texts: Vec<String> = Vec::new();
+    let mut prev = current.clone();
+    for req in reqs {
+        let input = build_doc_input(req.content.as_deref(), req.chunks.as_deref(), state)?;
+        let new_from =
+            parse_valid_from(req.valid_from.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
+        if new_from <= prev.valid_from {
+            return Err(ApiError::Superseded(
+                "new version valid_from must be after the current version's valid_from".into(),
+            ));
+        }
+        if let Some(to) = prev.valid_to {
+            if new_from >= to {
+                return Err(ApiError::Superseded(
+                    "current version is no longer open for replacement".into(),
+                ));
+            }
+        }
+        let new_version_id = new_id();
+        let new_version_no = prev.version + 1;
+        let version = VersionRow {
+            id: new_version_id,
+            doc_id,
+            tenant_id: actor.tenant_id.clone(),
+            user_id: actor.user_id.to_string(),
+            version: new_version_no,
+            title: current.title.clone(),
+            mime: current.mime.clone(),
+            content: input.content.clone(),
+            sha256: sha256_bytes(input.content.as_bytes()),
+            valid_from: new_from,
+            valid_to: None,
+            created_at: now,
+        };
+        let chunks: Vec<ChunkRow> = input
+            .chunks
+            .into_iter()
+            .map(|spec| ChunkRow {
+                id: new_id(),
+                doc_version_id: new_version_id,
+                tenant_id: actor.tenant_id.clone(),
+                chunk_no: spec.chunk_no,
+                section: spec.section,
+                text: spec.text,
+                sha256: spec.sha256,
+            })
+            .collect();
+        all_texts.extend(chunks.iter().map(|c| c.text.clone()));
+        prev = version.clone();
+        prepared_versions.push((version, chunks));
+    }
+    if all_texts.len() > MAX_BATCH_CHUNKS {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "batch exceeds MAX_BATCH_CHUNKS ({MAX_BATCH_CHUNKS})"
+        )));
+    }
+    ensure_embedding_available(state, &all_texts).await?;
+
+    // Build the final versions list for the response (prior versions plus new chain).
+    let first_new_from = prepared_versions
+        .first()
+        .map(|(v, _)| v.valid_from)
+        .unwrap_or(now);
+    let mut versions_after: Vec<VersionRow> = existing.clone();
+    if let Some(v) = versions_after
+        .iter_mut()
+        .find(|v| v.version == doc.current_version)
+    {
+        v.valid_to = Some(first_new_from);
+    }
+    for i in 0..prepared_versions.len() {
+        let mut v = prepared_versions[i].0.clone();
+        if i + 1 < prepared_versions.len() {
+            v.valid_to = Some(prepared_versions[i + 1].0.valid_from);
+        }
+        versions_after.push(v);
+    }
+    let final_doc = DocumentRow {
+        current_version: prev.version,
+        ..doc.clone()
+    };
+    let (final_version, final_chunks) = prepared_versions
+        .last()
+        .cloned()
+        .ok_or_else(|| ApiError::Internal("no versions prepared".into()))?;
+    let response = document_detail_json(
+        &final_doc,
+        &final_version,
+        &final_chunks,
+        &versions_after,
+        now,
+    );
+    let outbox_version_ids: Vec<Uuid> = std::iter::once(current.id)
+        .chain(prepared_versions.iter().map(|(v, _)| v.id))
+        .collect();
+
+    let mut tx = state.pool.begin().await?;
+    let mut closed_version_id = current.id;
+    let mut closed_expected_version = current.version;
+    for (version, chunks) in &prepared_versions {
+        let closed = sqlx::query(
+            "UPDATE document_versions SET valid_to=$1 WHERE id=$2 AND tenant_id=$3 AND valid_to IS NULL",
+        )
+        .bind(version.valid_from)
+        .bind(closed_version_id)
+        .bind(&actor.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+        if closed.rows_affected() == 0 {
+            return Err(ApiError::Superseded("version changed concurrently".into()));
+        }
+        sqlx::query(
+            "INSERT INTO document_versions (id, doc_id, tenant_id, user_id, version, title, mime, content, sha256, valid_from, valid_to, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11)",
+        )
+        .bind(version.id)
+        .bind(doc_id)
+        .bind(&actor.tenant_id)
+        .bind(actor.user_id.to_string())
+        .bind(version.version)
+        .bind(&version.title)
+        .bind(&version.mime)
+        .bind(&version.content)
+        .bind(&version.sha256)
+        .bind(version.valid_from)
+        .bind(version.created_at)
+        .execute(&mut *tx)
+        .await?;
+        for c in chunks {
+            sqlx::query(
+                "INSERT INTO chunks (id, doc_version_id, tenant_id, chunk_no, section, text, sha256) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            )
+            .bind(c.id)
+            .bind(c.doc_version_id)
+            .bind(&c.tenant_id)
+            .bind(c.chunk_no)
+            .bind(&c.section)
+            .bind(&c.text)
+            .bind(&c.sha256)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let updated_doc = sqlx::query(
+            "UPDATE documents SET current_version=$1 WHERE id=$2 AND tenant_id=$3 AND user_id=$4 AND current_version=$5",
+        )
+        .bind(version.version)
+        .bind(doc_id)
+        .bind(&actor.tenant_id)
+        .bind(actor.user_id.to_string())
+        .bind(closed_expected_version)
+        .execute(&mut *tx)
+        .await?;
+        if updated_doc.rows_affected() == 0 {
+            return Err(ApiError::Superseded("version changed concurrently".into()));
+        }
+        closed_version_id = version.id;
+        closed_expected_version = version.version;
+    }
+    enqueue_document_upsert_tx(&mut tx, &actor.tenant_id, &outbox_version_ids).await?;
+    if let Some(meta) = &idem {
+        idempotency::store_tx(&mut tx, meta, &response).await?;
+    }
+    tx.commit().await?;
+
+    audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.actor_email,
+        "document.version.batch_create",
+        Some(&doc_id.to_string()),
+        json!({"user_id": actor.user_id, "versions": prepared_versions.len(), "chunks": all_texts.len()}),
+    )
+    .await;
+    Ok(response)
+}
+
+pub async fn delete_documents_batch(
+    state: &AppState,
+    actor: &AuthUser,
+    ids: &[Uuid],
+    batch_id: &str,
+    idem: Option<IdempotencyMeta<'_>>,
+) -> Result<Value, ApiError> {
+    if ids.is_empty() {
+        return Err(ApiError::validation("ids must not be empty"));
+    }
+    if ids.len() > MAX_DOCUMENT_BATCH {
+        return Err(ApiError::validation(format!(
+            "ids must not exceed {MAX_DOCUMENT_BATCH} items"
+        )));
+    }
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(ApiError::validation("ids must be unique"));
+        }
+    }
+    let found: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM documents WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3",
+    )
+    .bind(ids)
+    .bind(&actor.tenant_id)
+    .bind(actor.user_id.to_string())
+    .fetch_all(&state.pool)
+    .await?;
+    if found.len() != ids.len() {
+        let present: HashSet<Uuid> = found.iter().map(|(id,)| *id).collect();
+        let missing: Vec<String> = ids
+            .iter()
+            .filter(|id| !present.contains(id))
+            .map(|id| id.to_string())
+            .collect();
+        return Err(ApiError::not_found(format!(
+            "documents not found: {}",
+            missing.join(", ")
+        )));
+    }
+    let results: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| json!({"index": i, "id": id, "status": "deleted"}))
+        .collect();
+    let response = json!({"results": results, "batch_id": batch_id, "deleted": ids.len()});
+    let filter = json!({"must": [{"key": "doc_id", "match": {"any": ids.iter().map(|u| u.to_string()).collect::<Vec<_>>()}}]});
+    let mut tx = state.pool.begin().await?;
+    let res =
+        sqlx::query("DELETE FROM documents WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3")
+            .bind(ids)
+            .bind(&actor.tenant_id)
+            .bind(actor.user_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+    if res.rows_affected() != ids.len() as u64 {
+        return Err(ApiError::Internal(
+            "concurrent document delete affected unexpected rows".into(),
+        ));
+    }
+    cleanup::enqueue_tx(
+        &mut tx,
+        &actor.tenant_id,
+        "qdrant",
+        json!({"filter": filter}),
+    )
+    .await?;
+    if let Some(meta) = &idem {
+        idempotency::store_tx(&mut tx, meta, &response).await?;
+    }
+    tx.commit().await?;
+    for _ in ids {
+        state.metrics.inc("documents_deleted_total", &[]);
+    }
+    audit(
+        &state.pool,
+        &actor.tenant_id,
+        &actor.actor_email,
+        "document.batch_delete",
+        None,
+        json!({"count": ids.len(), "user_id": actor.user_id}),
+    )
+    .await;
+    Ok(response)
+}
+
+/// Rebuild Qdrant points for every chunk of a document version from Postgres.
+/// Used by the outbox worker for bulk creates and superseded versions.
+pub async fn reindex_version_chunks(
+    state: &AppState,
+    tenant_id: &str,
+    version_id: Uuid,
+) -> Result<(), ApiError> {
+    let version: Option<VersionRow> = sqlx::query_as(safe_sql(format!(
+        "SELECT {VERSION_COLS} FROM document_versions WHERE id=$1 AND tenant_id=$2"
+    )))
+    .bind(version_id)
+    .bind(tenant_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(version) = version else {
+        return Ok(());
+    };
+    let chunks: Vec<ChunkRow> = sqlx::query_as(safe_sql(format!(
+        "SELECT {CHUNK_COLS} FROM chunks WHERE doc_version_id=$1 AND tenant_id=$2 ORDER BY chunk_no ASC"
+    )))
+    .bind(version_id)
+    .bind(tenant_id)
+    .fetch_all(&state.pool)
+    .await?;
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+    let dense_vecs = state.embedder.embed_batched(&texts).await.map_err(|e| {
+        state
+            .metrics
+            .inc("indexing_failures_total", &[("store", "embedder")]);
+        ApiError::IndexingUnavailable(format!("embedding service unavailable: {e}"))
+    })?;
+    if dense_vecs.len() != chunks.len()
+        || dense_vecs
+            .iter()
+            .any(|v| v.len() != state.config.embedding_dim)
+    {
+        return Err(ApiError::IndexingUnavailable(
+            "embedding response shape mismatch".into(),
+        ));
+    }
+    let points: Vec<PointInput> = chunks
+        .iter()
+        .zip(dense_vecs)
+        .map(|(c, dense)| PointInput {
+            id: c.id,
+            dense,
+            sparse: sparse_bm25(&c.text),
+            payload: chunk_payload(
+                tenant_id,
+                &version.user_id,
+                version.doc_id,
+                version.id,
+                c,
+                version.valid_from,
+                version.valid_to,
+            ),
+        })
+        .collect();
+    vectors::upsert_points(state, &points).await
 }
 
 pub struct ListDocsParams {

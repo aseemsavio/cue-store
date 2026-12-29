@@ -1,81 +1,86 @@
 # cue-store
 
-A multi-tenant temporal memory database for AI agents. One static Rust binary serves a
-React UI, a versioned REST API, a Streamable HTTP MCP server, and an OAuth 2.1 bridge
-for MCP clients. All state lives in Postgres, Qdrant, and Dgraph; embeddings come from
-an external Text Embeddings Inference (TEI) service. Identity comes from your own OIDC
-provider. No Redis, no ORM, no local state.
+**Cloud memory store for AI agents. Bring your own pipeline.**
 
-## What it stores
+Cue Store is a headless, multi-tenant memory store for AI agents. It stores temporal
+memories, versioned documents, and a knowledge graph behind one API, exposed over **MCP**
+and **REST**. It ships without an opinionated ingestion or agent-memory pipeline: your
+coding agent, framework, or service decides what to extract, link, consolidate, and recall.
 
-- **Memories** (fact, preference, event, skill, note): inline text or subject-predicate-object
-  triples with half-open temporal validity `[valid_from, valid_to)`. Updating a memory creates
-  a new row that supersedes the old one, preserving history.
-- **Documents**: versioned titles/content/chunks with temporal validity. Replacing a version
-  closes the previous version and keeps every prior version queryable by version number or
-  `as_of`.
-- **Hybrid retrieval**: Qdrant dense vectors (384d, `BAAI/bge-small-en-v1.5`) plus sparse BM25
-  prefetch and RRF fusion (`RRF_K=60`), combined with lexical BM25/ILIKE fallback and Dgraph
-  entity paths. Queries are tenant+user scoped and validity-filtered at `as_of`.
-- **Memory token budgets**: query responses default to an 800-token budget estimate
-  and include HMAC-signed pagination cursors.
+Most memory products bundle a pipeline with the store, leaving less room to customize.
+Cue Store gives you the store, so agents keep full control while connecting over MCP with
+a browser OAuth flow or REST with scoped API keys.
 
-## Screens
+## Screenshots
 
-- **Login**: redirects to `/auth/login` for OIDC PKCE sign-in; shows error hints.
-- **Dashboard**: read-only storage metrics for memories by kind, graph relations,
-  entities, vectors, documents, versions, and chunks. The UI shows no search, document
-  browser, or upload form; retrieval and document ingestion are API/MCP surfaces.
-- **Admin**: searchable tenant user list, impersonate button when
-  `IMPERSONATION_ENABLED=true`, sticky impersonation banner with Exit.
-- **User menu**: identity and logout.
+One query blends memories, graph relations, and document passages:
 
-The UI uses the dark design tokens in [DESIGN.md](DESIGN.md) (near-black surfaces,
-Spotify green accent, pill buttons, uppercase labels, no images, no em dashes).
+![Cue Store unified search](docs/screenshots/search.png)
+
+Temporal knowledge graph with focus mode, entity inspection, and lazy traversal:
+
+![Cue Store knowledge graph](docs/screenshots/graph.png)
+
+Storage dashboard with counts for memories, graph, entities, vectors, documents, and chunks:
+
+![Cue Store storage dashboard](docs/screenshots/storage.png)
+
+## Features
+
+- **MCP with OAuth 2.1**: Streamable HTTP at `/mcp`; 16 tools for memories, documents,
+  graph relations, and batch writes. Built-in browser OAuth flow with dynamic client
+  registration, PKCE S256, consent, EdDSA tokens, and rotating refresh tokens.
+- **REST API with API keys**: `/v1/*` for tools and services. Scoped `csk_...` keys are
+  non-admin, revocable, and expiring. OIDC bearer tokens work directly too.
+- **Headless by design**: no bundled extraction, consolidation, or recall pipeline. Your
+  agent owns the pipeline; Cue Store handles durable storage, temporal modeling, hybrid
+  retrieval, and access.
+- **Temporal primitives**: half-open `[valid_from, valid_to)` validity, supersession
+  history, `as_of` queries, and versioned documents queryable by `version` or `as_of`.
+- **Hybrid retrieval**: Qdrant dense vectors plus sparse BM25 with RRF fusion, lexical
+  fallback, validity filtering, tenant and user isolation, token budgets, and HMAC-signed
+  pagination cursors.
+- **Knowledge graph**: subject-predicate-object relations with temporal validity and
+  implicit entity resolution, exposed by API, MCP, traversal, and interactive canvas.
+- **Cloud-ready**: one static Rust binary with an embedded React UI. Stateless replicas,
+  Postgres + Qdrant + Dgraph, external TEI embedder, Prometheus metrics, OpenTelemetry,
+  no Redis, no ORM.
+- **OIDC only**: no built-in passwords. Identity comes from your OIDC provider; claims
+  and roles map to tenants, permissions, and admins.
 
 ## Quickstart (Docker Compose)
 
 ```bash
-cp .env.example .env    # edit OIDC_* and secrets for real use
+cp .env.example .env    # set OIDC_* and secrets for real use
 docker compose up -d --build
 curl http://localhost:3000/healthz
 curl http://localhost:3000/readyz
 ```
 
-Compose starts Postgres 16, Qdrant v1.21.0, Dgraph v24.1.9, Zitadel v3 with its Console
-on `127.0.0.1:8081`, the external TEI embedder (`ghcr.io/huggingface/text-embeddings-inference:cpu-1.8.2`,
-model `BAAI/bge-small-en-v1.5`, published on `127.0.0.1:8082`), and the app on
-`127.0.0.1:3000`. All ports bind to loopback. The TEI image is amd64-only; on arm64 hosts
-use `EMBEDDING_MOCK=true` for local verification, or point `EMBEDDING_BASE_URL` at a remote
-TEI service.
+Compose starts the app (`:3000`), Postgres 16, Qdrant, Dgraph, Zitadel (`:8081`), and TEI
+(`:8082`) on loopback. Bootstrap Zitadel with `scripts/setup-zitadel.sh`, which prints the
+console steps for org `homelab`, project `cue-store`, app `cue-store-web`, callback
+`http://localhost:3000/auth/callback`.
 
-Bootstrap Zitadel with `scripts/setup-zitadel.sh`, which waits for Zitadel and prints the
-console steps (org `homelab`, project `cue-store`, app `cue-store-web`, callback
-`http://localhost:3000/auth/callback`).
+The TEI image is amd64-only. On arm64 hosts, point `EMBEDDING_BASE_URL` at a remote TEI
+service or set `EMBEDDING_MOCK=true` for local checks.
 
-## Local development without Compose
+### Local development
 
 ```bash
-# Start Postgres/Qdrant/Dgraph (or use compose services)
+npm --prefix web ci && npm --prefix web run build   # embedded at compile time
 cargo build --release --locked
+
 EMBEDDING_MOCK=true \
 DATABASE_URL=postgres://cue_store:cue_store@localhost:5432/cue_store \
 QDRANT_URL=http://localhost:6333 DGRAPH_URL=http://localhost:8080 \
-DISABLE_AUTH=true \
-  ./target/release/cue-store
+DISABLE_AUTH=true ./target/release/cue-store
 ```
 
 `DISABLE_AUTH=true` is a local dev bypass only; startup refuses it in production
 (`APP_ENV=production` or an HTTPS `PUBLIC_ORIGIN`).
 
-Web UI build (embedded at compile time with `rust-embed` from `web/dist`):
-
-```bash
-npm --prefix web ci
-npm --prefix web run build
-```
-
-## AI agents and MCP
+## Connect an agent (MCP)
 
 Point any MCP client at `https://your-host/mcp`:
 
@@ -91,73 +96,84 @@ claude mcp add --transport http cue-store https://your-host/mcp
 }
 ```
 
-```json
-{
-  "mcp": {
-    "cue-store": { "type": "remote", "url": "https://your-host/mcp" }
-  }
-}
+MCP clients authenticate through the built-in OAuth 2.1 bridge: dynamic client
+registration, PKCE S256, a browser consent screen, EdDSA access tokens, and rotating
+refresh tokens. Unauthenticated `/mcp` calls return `401` with `WWW-Authenticate` pointing
+at `/.well-known/oauth-protected-resource`. IdP bearer tokens also work, and clients can
+be pre-registered with:
+
+```bash
+cue-store oauth-client add --name ... --redirect-uri ...
 ```
 
-Tools (9): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
-`create_document`, `add_document_version`, `get_document`, `delete_document`.
+Tools (16): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
+`create_document`, `add_document_version`, `get_document`, `delete_document`,
+`remember_relations`, `query_graph`, `forget_relations`, `remember_memories`,
+`forget_memories`, `create_documents`, `add_document_versions`.
 
-MCP clients authenticate through the built-in OAuth 2.1 bridge: dynamic client
-registration, PKCE S256, a browser consent screen, EdDSA access tokens, and rotating refresh
-tokens. Unauthenticated `/mcp` calls return `401` with `WWW-Authenticate` pointing at
-`/.well-known/oauth-protected-resource`. IdP Bearer tokens (JWT or RFC 7662 opaque) also
-work directly. Pre-register a client with an exact callback using
-`cue-store oauth-client add --name ... --redirect-uri ...`.
+## Use the API
 
-## Security
+```bash
+curl -X POST "$CUE_STORE/v1/memories" \
+  -H "Authorization: Bearer csk_..." \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"fact","text":"The deploy window is Tuesday","source":"runbook"}'
 
-- OIDC token validation: EdDSA/RS256/ES256/PS256 via provider JWKS (refresh on unknown
-  `kid`), issuer, expiry/nbf with 60s leeway, audience allowlist, `email_verified` required
-  by default, tenant claim and permission/role union. See [docs/AUTH.md](docs/AUTH.md).
-- Browser sessions: short-lived EdDSA access cookie plus rotating opaque refresh token
-  family, `HttpOnly; Secure` (HTTPS, `__Host-` prefix for `Path=/` and `__Secure-` for
-  `/auth`) `SameSite=Lax`, 30-day sliding idle
-  with reuse detection that revokes the whole family and audits `session.reuse_detected`.
-- Own signing keys: `JWT_KEYS` JSON array of `{kid, private_key_pkcs8_pem}` Ed25519 keys;
-  first signs, all verify; `/.well-known/jwks.json` publishes public keys. Production
-  requires `JWT_KEYS`; dev falls back to a persisted-file-free ephemeral dev key.
-- Admin impersonation is opt-in (`IMPERSONATION_ENABLED=false` by default), admin-only,
-  tenant-scoped, audited on start/stop, and ignored for non-admins.
-- Security headers on every response; cookie-authenticated mutations require a same-origin
-  `Origin`/`Referer`; `Cache-Control: no-store` on API/MCP/auth/OAuth responses; secrets and
-  tokens are never logged. Error bodies always use `{"error","error_description"}`.
+curl -X POST "$CUE_STORE/v1/query" \
+  -H "Authorization: Bearer csk_..." \
+  -H "Content-Type: application/json" \
+  -d '{"q":"deploy window","limit":5}'
+```
+
+Create API keys from a signed-in browser session with `POST /v1/api-keys`. Each key is
+bound to your user and tenant, scoped to a subset of your permissions, non-admin, and
+optionally expiring. The secret is shown once. Errors are always
+`{"error","error_description"}` with `X-Request-Id`.
+
+## Authentication
+
+Authentication is **OIDC only**; cue-store has no password database.
+
+- **Web**: Authorization Code + PKCE against your OIDC provider, short-lived EdDSA access
+  cookie, rotating refresh token family with reuse detection.
+- **MCP**: OAuth 2.1 bridge with browser consent and dynamic client registration; IdP
+  bearer tokens accepted directly.
+- **API**: scoped API keys (`csk_...`) or OIDC bearer tokens.
+- **Admin**: opt-in impersonation is admin-only, tenant-scoped, and audited.
+
+See [docs/AUTH.md](docs/AUTH.md) for claims, roles, sessions, and the OAuth bridge.
 
 ## Configuration
 
-All configuration is environment variables. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
-for every variable, defaults, and limits. Core variables:
+All configuration is environment variables; see
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md) for every variable, default, and limit.
+Core variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | `postgres://cue_store:cue_store@localhost:5432/cue_store` | Postgres connection |
 | `BIND_ADDR` | `0.0.0.0:3000` | Listen address |
-| `PUBLIC_ORIGIN` | `http://localhost:3000` | Canonical origin; HTTPS enables production guards/HSTS/secure cookies |
+| `PUBLIC_ORIGIN` | `http://localhost:3000` | Canonical origin; HTTPS enables production guards, HSTS, secure cookies |
 | `APP_ENV` | `development` | `production` enables strict startup checks |
 | `DISABLE_AUTH` | `false` | Local smoke bypass only; refused in production |
-| `QDRANT_URL` / `QDRANT_COLLECTION` | `http://localhost:6333` / `memories_v1` | Qdrant endpoint/collection |
+| `QDRANT_URL` / `QDRANT_COLLECTION` | `http://localhost:6333` / `memories_v1` | Qdrant endpoint and collection |
 | `DGRAPH_URL` | `http://localhost:8080` | Dgraph HTTP endpoint |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `http://localhost:8081` / `BAAI/bge-small-en-v1.5` / `384` | TEI embedder |
 | `EMBEDDING_MOCK` | `false` | Deterministic local embeddings without TEI |
-| `JWT_KEYS` | none (ephemeral dev key) | Ed25519 signing/verification keys JSON |
-| `CURSOR_HMAC_SECRET` | dev placeholder | Signs pagination cursors; >=16 random chars in production |
-| `ADMIN_EMAILS`, `OIDC_ADMIN_ROLES` | none / `admin` | Admin grants |
+| `JWT_KEYS` | none (ephemeral dev key) | Ed25519 signing and verification keys JSON |
+| `CURSOR_HMAC_SECRET` | dev placeholder | Signs pagination cursors; 16+ random chars in production |
+| `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` / `OIDC_REDIRECT_URI` | none | OIDC provider settings |
+| `ADMIN_EMAILS` / `OIDC_ADMIN_ROLES` | none / `admin` | Admin grants |
 | `IMPERSONATION_ENABLED` | `false` | Opt-in admin impersonation |
 | `METRICS_TOKEN` | none | Optional Bearer token for `/metrics` |
 
 ## Operations
 
 cue-store is stateless: replicas share Postgres, Qdrant, and Dgraph, verify tokens with
-`JWT_KEYS`, and coordinate cleanup work through Postgres
-`FOR UPDATE SKIP LOCKED` jobs. `/healthz` is liveness with no dependency checks;
-`/readyz` checks Postgres, Qdrant `/readyz`, Dgraph `/health`, and embedder `/health`
-in parallel with a 2s cache and returns `503` while draining on SIGTERM. Request timeouts
-default to 30s (300s for `POST /v1/documents*`); JSON bodies are capped by
-`MAX_DOC_BYTES` plus 1 MiB.
+`JWT_KEYS`, and coordinate cleanup through Postgres `FOR UPDATE SKIP LOCKED` jobs.
+`/healthz` is liveness; `/readyz` checks Postgres, Qdrant, Dgraph, and embedder in parallel
+and returns `503` while draining. `/metrics` exposes Prometheus metrics, and OTEL export is
+optional.
 
 More documentation:
 

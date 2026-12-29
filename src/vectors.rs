@@ -308,26 +308,29 @@ pub struct VectorHit {
     pub payload: Value,
 }
 
-/// Hybrid dense + sparse BM25 search through the Qdrant Query API. Uses a
-/// prefetch of both retrievers and server-side RRF fusion with k=configured
-/// (`RRF_K`, default 60). When `dense` is None (embedding degraded), runs the
-/// sparse prefetch only.
-pub async fn hybrid_search(
-    state: &AppState,
+fn hybrid_query_body(
     filter: &Value,
     dense: Option<&[f32]>,
     sparse: &SparseVec,
     limit: usize,
-) -> Result<Vec<VectorHit>, ApiError> {
-    let prefetch_limit = (limit * 4).max(40) as u64;
+    prefetch_limit: u64,
+    rrf_k: f64,
+    dense_min_score: f32,
+) -> Option<Value> {
     let mut prefetch = Vec::new();
     if let Some(d) = dense {
-        prefetch.push(json!({
+        let mut dense_prefetch = json!({
             "query": d,
             "using": "dense",
             "limit": prefetch_limit,
             "filter": filter
-        }));
+        });
+        if dense_min_score > 0.0 {
+            if let Some(obj) = dense_prefetch.as_object_mut() {
+                obj.insert("score_threshold".into(), json!(dense_min_score));
+            }
+        }
+        prefetch.push(dense_prefetch);
     }
     if !sparse.is_empty() {
         prefetch.push(json!({
@@ -338,7 +341,7 @@ pub async fn hybrid_search(
         }));
     }
     if prefetch.is_empty() {
-        return Ok(Vec::new());
+        return None;
     }
     let body = if prefetch.len() == 1 {
         let mut one = prefetch[0].clone();
@@ -350,11 +353,38 @@ pub async fn hybrid_search(
     } else {
         json!({
             "prefetch": prefetch,
-            "query": {"rrf": {"k": state.config.rrf_k.max(1.0) as u64}},
+            "query": {"rrf": {"k": rrf_k.max(1.0) as u64}},
             "limit": limit as u64,
             "with_payload": true,
             "filter": filter
         })
+    };
+    Some(body)
+}
+
+/// Hybrid dense + sparse BM25 search through the Qdrant Query API. Uses a
+/// prefetch of both retrievers and server-side RRF fusion with k=configured
+/// (`RRF_K`, default 60). Dense prefetch ignores neighbors below
+/// `QUERY_MIN_SCORE` so unrelated nearest neighbors do not enter fusion. When
+/// `dense` is None (embedding degraded), runs the sparse prefetch only.
+pub async fn hybrid_search(
+    state: &AppState,
+    filter: &Value,
+    dense: Option<&[f32]>,
+    sparse: &SparseVec,
+    limit: usize,
+) -> Result<Vec<VectorHit>, ApiError> {
+    let prefetch_limit = (limit * 4).max(40) as u64;
+    let Some(body) = hybrid_query_body(
+        filter,
+        dense,
+        sparse,
+        limit,
+        prefetch_limit,
+        state.config.rrf_k,
+        state.config.query_min_score,
+    ) else {
+        return Ok(Vec::new());
     };
     let url = collection_url(state, "/points/query");
     let val = qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
@@ -414,6 +444,43 @@ mod tests {
         let expected = 1.0 / 62.0 + 1.0 / 61.0;
         assert!((fused[0].1 - expected).abs() < 1e-12);
         assert_eq!(fused.len(), 3);
+    }
+
+    #[test]
+    fn hybrid_body_applies_dense_threshold_and_keeps_sparse_lexical() {
+        let filter = json!({"must": []});
+        let dense = vec![0.1f32, 0.2, 0.3];
+        let sparse = SparseVec {
+            indices: vec![1, 2],
+            values: vec![0.5, 0.25],
+        };
+        let body =
+            hybrid_query_body(&filter, Some(&dense), &sparse, 10, 40, 60.0, 0.55).expect("body");
+        let prefetch = body["prefetch"].as_array().expect("prefetch");
+        assert_eq!(prefetch.len(), 2);
+        assert_eq!(prefetch[0]["using"], "dense");
+        assert_eq!(prefetch[1]["using"], "bm25");
+        let threshold = prefetch[0]["score_threshold"].as_f64().expect("threshold");
+        assert!((threshold - 0.55).abs() < 1e-5);
+        assert!(prefetch[1].get("score_threshold").is_none());
+
+        let sparse_only =
+            hybrid_query_body(&filter, None, &sparse, 10, 40, 60.0, 0.55).expect("sparse body");
+        assert_eq!(sparse_only["using"], "bm25");
+        assert_eq!(sparse_only["limit"], 10);
+        assert!(hybrid_query_body(
+            &filter,
+            None,
+            &SparseVec {
+                indices: vec![],
+                values: vec![]
+            },
+            10,
+            40,
+            60.0,
+            0.55
+        )
+        .is_none());
     }
 
     #[test]

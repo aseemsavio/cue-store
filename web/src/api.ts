@@ -49,6 +49,163 @@ export type StorageStats = {
   vectors: number
 }
 
+export type MemoryKind = 'fact' | 'preference' | 'event' | 'skill' | 'note'
+
+export type ValidityWindow = {
+  from: string
+  to: string | null
+  as_of: string
+  is_valid: boolean
+}
+
+export type QueryMemory = {
+  id: string
+  kind: MemoryKind
+  text: string
+  valid: ValidityWindow
+  superseded_by: string | null
+  source: string | null
+  created_at: string
+  valid_from: string
+  valid_to: string | null
+  supersedes_id: string | null
+  score: number
+}
+
+export type QueryChunk = {
+  id: string
+  chunk_id: string
+  document_id: string
+  doc_id: string
+  version_id: string
+  version: number
+  chunk_no: number
+  section: string | null
+  title: string
+  text: string
+  valid_from: string
+  valid_to: string | null
+  score: number
+}
+
+export type QueryResponse = {
+  query: string | null
+  as_of: string
+  limit: number
+  token_budget: number
+  estimated_tokens: number
+  degraded: boolean
+  truncated: boolean
+  next_cursor: string | null
+  memories?: QueryMemory[]
+  chunks?: QueryChunk[]
+}
+
+export type DocumentSummary = {
+  id: string
+  title: string
+  mime: string
+  current_version: number
+  created_at: string
+  valid_from: string
+  valid_to: string | null
+  updated_at: string
+}
+
+export type DocumentDetail = {
+  id: string
+  title: string
+  mime: string
+  current_version: number
+  version: number
+  status: 'current' | 'historical'
+  valid: ValidityWindow
+  chunks: Array<{
+    id: string
+    chunk_no: number
+    section: string | null
+    text: string
+    sha256: string
+  }>
+}
+
+export type QueryRequest = {
+  q?: string
+  filters?: {
+    kinds?: MemoryKind[]
+    ids?: string[]
+    source?: string
+  }
+  temporal?: { as_of?: string }
+  include?: Array<'memories' | 'chunks'>
+  limit?: number
+  token_budget?: number
+  cursor?: string
+}
+
+export type GraphEndpoint = {
+  id: string | null
+  name: string | null
+}
+
+export type GraphRelation = {
+  id: string
+  subject: GraphEndpoint
+  predicate: string
+  object: GraphEndpoint
+  valid_from: string
+  valid_to: string | null
+  valid: ValidityWindow
+  supersedes_id: string | null
+  superseded_by: string | null
+  source: string | null
+  created_at: string
+}
+
+export type GraphEntity = {
+  id: string
+  type: string
+  canonical_name: string
+  display_name: string
+  aliases: string[]
+  created_at: string
+}
+
+export type GraphEntityDetail = GraphEntity & {
+  as_of: string
+  relations: GraphRelation[]
+}
+
+export type GraphTraversePath = {
+  from: GraphEndpoint
+  predicate: string
+  to: GraphEndpoint
+  memory_id: string
+  kind: string | null
+  source: string | null
+  hops: number
+  direction: string
+  valid_from: string
+  valid_to: string | null
+}
+
+export type GraphTraverseResponse = {
+  entity: GraphEndpoint
+  depth: number
+  direction: string
+  as_of: string
+  paths: GraphTraversePath[]
+}
+
+export type GraphTraverseRequest = {
+  entity: string | { id: string }
+  depth?: 1 | 2
+  direction?: 'in' | 'out' | 'both'
+  predicate?: string
+  as_of?: string
+  limit?: number
+}
+
 export class ApiError extends Error {
   status: number
   body: Record<string, unknown> | null
@@ -118,6 +275,7 @@ async function req<T>(path: string, init?: ReqInit, retried = false): Promise<T>
 }
 
 function qs(params: Record<string, string | number | undefined | null>): string {
+  // Query params are encoded in insertion order; empty values are omitted.
   const sp = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== '') sp.set(k, String(v))
@@ -132,6 +290,29 @@ export const api = {
   logout: () => req<void>('/auth/logout', { method: 'POST', skipRefresh: true }),
   stats: () => req<StorageStats>('/v1/stats'),
   adminUsers: (q: string) => req<{ users: AdminUser[] }>(`/v1/admin/users${qs({ q })}`),
+  query: (body: QueryRequest) =>
+    req<QueryResponse>('/v1/query', { method: 'POST', body: JSON.stringify(body) }),
+  documents: (params: Record<string, string | number | undefined | null>) =>
+    req<{ documents: DocumentSummary[]; next_cursor: string | null }>(
+      `/v1/documents${qs(params)}`,
+    ),
+  document: (id: string, params: Record<string, string | number | undefined | null>) =>
+    req<DocumentDetail>(`/v1/documents/${encodeURIComponent(id)}${qs(params)}`),
+  graphRelations: (params: Record<string, string | number | undefined | null>) =>
+    req<{ relations: GraphRelation[]; next_cursor: string | null }>(
+      `/v1/graph/relations${qs(params)}`,
+    ),
+  graphEntities: (params: Record<string, string | number | undefined | null>) =>
+    req<{ entities: GraphEntity[]; next_cursor: string | null }>(
+      `/v1/graph/entities${qs(params)}`,
+    ),
+  graphEntity: (id: string, params: Record<string, string | number | undefined | null>) =>
+    req<GraphEntityDetail>(`/v1/graph/entities/${encodeURIComponent(id)}${qs(params)}`),
+  graphTraverse: (body: GraphTraverseRequest) =>
+    req<GraphTraverseResponse>('/v1/graph/traverse', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 }
 
 export function initials(email: string, displayName?: string | null): string {
