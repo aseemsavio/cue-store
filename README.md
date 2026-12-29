@@ -30,17 +30,18 @@ provider. No Redis, no ORM, no local state.
 ## Screens
 
 - **Login**: redirects to `/auth/login` for OIDC PKCE sign-in; shows error hints.
-- **Dashboard**: read-only storage metrics for memories by kind, graph relations,
-  entities, vectors, documents, versions, and chunks.
-- **Search**: unified read-only recall across every stored type. Press Enter to search;
-  the query and current page stay in the URL for reloads and sharing. Results combine
+- **Search** (default `/`): unified read-only recall across every stored type. The search
+  bar is the default landing view. Press Enter or use the submit button to search; the
+  query and current page stay in the URL for reloads and sharing. Results combine
   memories (facts, preferences, events, skills, notes), graph entities and relations, and
-  document passages with highlighted matches and Previous/Next pagination. Jump in from
-  the Overview search action or the `/` and `Cmd/Ctrl+K` shortcuts. Document upload and
-  writes remain API/MCP surfaces.
+  document passages with highlighted matches and Previous/Next pagination. Use `/` or
+  `Cmd/Ctrl+K` to focus search. Document upload and writes remain API/MCP surfaces.
+- **Storage** (`/storage`): read-only storage metrics for memories by kind, knowledge
+  graph, entities, vectors, documents, versions, and chunks. Reachable from the user menu;
+  the Cue Store logo and `/` shortcut return to Search.
 - **Admin**: searchable tenant user list, impersonate button when
   `IMPERSONATION_ENABLED=true`, sticky impersonation banner with Exit.
-- **User menu**: identity and logout.
+- **User menu**: identity, Storage, Admin Users, and logout.
 
 The UI uses the dark design tokens in [DESIGN.md](DESIGN.md) (near-black surfaces,
 Spotify green accent, pill buttons, uppercase labels, no images, no em dashes).

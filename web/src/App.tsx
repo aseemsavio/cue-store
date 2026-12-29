@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import {
+  Database,
   ExternalLink,
   Eye,
   Github,
@@ -17,13 +18,13 @@ import { Admin } from './Admin'
 import { Search as SearchPage } from './Search'
 import { Logo } from './Logo'
 
-type Page = 'dashboard' | 'search' | 'admin'
+type Page = 'storage' | 'search' | 'admin'
 type Theme = 'dark' | 'light'
 
 function pageFromPath(path: string): Page {
   if (path.startsWith('/admin')) return 'admin'
-  if (path.startsWith('/search')) return 'search'
-  return 'dashboard'
+  if (path.startsWith('/storage')) return 'storage'
+  return 'search'
 }
 
 function currentTheme(): Theme {
@@ -89,9 +90,9 @@ export default function App() {
     document.title =
       page === 'admin'
         ? 'Users · Cue Store'
-        : page === 'search'
-          ? 'Search · Cue Store'
-          : 'Overview · Cue Store'
+        : page === 'storage'
+          ? 'Storage · Cue Store'
+          : 'Search · Cue Store'
   }, [page])
 
   useEffect(() => {
@@ -131,7 +132,7 @@ export default function App() {
       if (isShortcut || isCommandK) {
         e.preventDefault()
         setMenuOpen(false)
-        navigate('/search', { state: { focusSearch: true } })
+        navigate('/', { state: { focusSearch: true } })
       }
     }
     window.addEventListener('keydown', onKey)
@@ -211,14 +212,15 @@ export default function App() {
                   <b>{impersonating ? impersonating.target_email : user.display_name || user.email}</b>
                   <span>{impersonating ? `via ${impersonating.actor_email}` : user.email}</span>
                 </div>
+                <button type="button" onClick={() => go('/storage')}>
+                  <Database size={15} /> Storage
+                </button>
                 {user.is_admin && (
-                  <>
-                    <button type="button" onClick={() => go('/admin')}>
-                      <Users size={15} /> Users
-                    </button>
-                    <div className="menu-sep" />
-                  </>
+                  <button type="button" onClick={() => go('/admin')}>
+                    <Users size={15} /> Users
+                  </button>
                 )}
+                <div className="menu-sep" />
                 <button type="button" onClick={logout}>
                   <LogOut size={15} /> Sign out
                 </button>
@@ -255,8 +257,8 @@ export default function App() {
 
       <main>
         <Routes>
-          <Route path="/" element={<Dashboard />} />
-          <Route path="/search" element={<SearchPage user={user} />} />
+          <Route path="/" element={<SearchPage user={user} />} />
+          <Route path="/storage" element={<Dashboard />} />
           <Route
             path="/admin/*"
             element={user.is_admin ? <Admin user={user} /> : <Navigate to="/" replace />}

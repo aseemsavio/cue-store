@@ -10,37 +10,6 @@
 }
 .spin { animation: spin 0.9s linear infinite; }
 
-.dash-head {
-  display: flex; align-items: center; justify-content: flex-end;
-  gap: 20px; flex-wrap: wrap;
-  margin-bottom: 22px;
-}
-.dash-search {
-  display: inline-flex; align-items: center; gap: 10px;
-  height: 40px; padding: 0 12px 0 16px;
-  border-radius: var(--pill);
-  background: var(--elev); color: var(--ink-2);
-  box-shadow: inset 0 0 0 1px var(--line);
-  font-size: 11px; font-weight: 700; letter-spacing: 1.1px; text-transform: uppercase;
-  white-space: nowrap;
-  transition: background 0.16s var(--ease), color 0.16s var(--ease),
-    box-shadow 0.16s var(--ease), transform 0.12s var(--ease);
-}
-.dash-search:hover {
-  background: var(--surface); color: var(--ink);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
-}
-.dash-search:active { transform: scale(0.97); }
-.dash-search svg { flex: none; color: var(--accent); }
-.dash-search kbd {
-  display: inline-grid; place-items: center;
-  min-width: 22px; height: 22px; padding: 0 6px;
-  border-radius: 6px;
-  background: var(--surface-2); color: var(--ink-3);
-  box-shadow: inset 0 0 0 1px var(--line);
-  font: inherit; font-size: 10px; letter-spacing: 0;
-}
-
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -139,9 +108,6 @@
 
 @media (max-width: 600px) {
   .dash { padding: 18px 14px 80px; }
-  .dash-head { align-items: stretch; gap: 14px; margin-bottom: 18px; }
-  .dash-search { width: 100%; justify-content: center; }
-  .dash-search kbd { display: none; }
   .metric-card { min-height: 116px; padding: 15px 16px; }
   .metric-memories { padding: 18px; }
   .metric-label { font-size: 12.5px; }
@@ -159,7 +125,6 @@
 .tint-event { --k: var(--warn); }
 .tint-skill { --k: var(--danger); }
 .tint-note { --k: var(--ink-2); }
-.tint-graph { --k: var(--blue); }
 .tint-document { --k: var(--ink-2); }
 
 .search-view {
@@ -311,12 +276,6 @@
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--line-strong);
 }
-.memory-card { padding-left: 25px; }
-.card-rail {
-  position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
-  background: var(--k, var(--ink-3));
-  opacity: 0.85;
-}
 .card-body { flex: 1; min-width: 0; display: grid; gap: 10px; }
 .card-top {
   display: flex; align-items: center; justify-content: space-between;
@@ -389,26 +348,106 @@ mark {
   mask-image: linear-gradient(to bottom, transparent, #000);
 }
 
-.triple {
+.graph-view { display: grid; gap: 28px; padding: 4px 0 2px; }
+.graph-cluster {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center; gap: 14px;
+  grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
+  align-items: start;
+  column-gap: 40px;
+  animation: riseIn 0.28s var(--ease) both;
+  animation-delay: calc(var(--i, 0) * 26ms);
 }
-.node {
-  display: flex; align-items: center; min-height: 42px;
+.graph-root {
+  position: relative;
+  display: flex; align-items: center; gap: 10px;
+  min-height: 42px; min-width: 0;
+  padding: 9px 15px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  color: var(--ink);
+  font-size: 14px; font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.graph-root::after {
+  content: '';
+  position: absolute; top: 21px; right: -20px;
+  width: 20px; height: 1px;
+  background: var(--line-strong);
+}
+.graph-root-dot {
+  width: 7px; height: 7px; flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.graph-branches { display: grid; gap: 12px; min-width: 0; }
+.graph-branch {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  column-gap: 24px;
+  min-width: 0;
+}
+.graph-branch::before {
+  content: '';
+  position: absolute; left: -20px; top: 21px;
+  width: 20px; height: 1px;
+  background: var(--line-strong);
+}
+.graph-branch:not(:last-child)::after {
+  content: '';
+  position: absolute; left: -20px; top: 21px; bottom: -33px;
+  width: 1px;
+  background: var(--line-strong);
+}
+.graph-edge {
+  position: relative;
+  display: flex; align-items: center; gap: 7px;
+  min-height: 42px;
+  color: var(--ink-3);
+}
+.graph-edge::after {
+  content: '';
+  position: absolute; left: 100%; top: 50%;
+  width: 12px; height: 1px;
+  background: var(--line-strong);
+}
+.graph-edge svg { flex: none; color: var(--ink-3); }
+.graph-values { position: relative; display: grid; gap: 10px; min-width: 0; }
+.graph-values::before {
+  content: '';
+  position: absolute; left: -12px; top: 21px; bottom: 21px;
+  width: 1px;
+  background: var(--line-strong);
+}
+.graph-value {
+  position: relative;
+  display: flex; align-items: center;
+  min-height: 42px;
+  min-width: 0;
+}
+.graph-value::before {
+  content: '';
+  position: absolute; left: -12px; top: 50%;
+  width: 12px; height: 1px;
+  background: var(--line-strong);
+}
+.graph-leaf {
+  display: inline-flex; align-items: center;
+  max-width: 100%;
+  min-height: 42px;
   padding: 9px 15px;
   border-radius: 12px;
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--line);
-  font-size: 14px; font-weight: 700;
+  color: var(--ink);
+  font-size: 14px; font-weight: 600;
   overflow-wrap: anywhere;
-  transition: background 0.16s var(--ease);
 }
-.result-card:hover .node { background: var(--surface-2); }
-.edge { display: flex; align-items: center; gap: 8px; color: var(--ink-3); min-width: 0; }
-.edge svg { flex: none; }
 .predicate {
-  max-width: 170px; padding: 5px 12px;
+  max-width: 190px; padding: 6px 12px;
   border-radius: var(--pill);
   background: var(--accent-soft); color: var(--accent);
   font-size: 10px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase;
@@ -503,19 +542,34 @@ mark {
   .search-view.idle .searchbar input { font-size: 16px; }
   .search-results { margin-top: 24px; gap: 32px; }
   .result-card { padding: 16px 16px; border-radius: 13px; }
-  .memory-card { padding-left: 19px; }
   .memory-text { font-size: 14.5px; }
-  .triple { gap: 10px; }
-  .node { min-height: 38px; padding: 8px 12px; font-size: 13.5px; }
+  .graph-cluster { column-gap: 30px; grid-template-columns: minmax(0, 170px) minmax(0, 1fr); }
+  .graph-root::after { right: -15px; width: 15px; }
+  .graph-branch::before { left: -15px; width: 15px; }
+  .graph-branch:not(:last-child)::after { left: -15px; }
+  .graph-root, .graph-leaf { min-height: 38px; padding: 8px 12px; font-size: 13.5px; }
+  .graph-edge { min-height: 38px; }
+  .graph-value { min-height: 38px; }
+  .graph-values::before { top: 19px; bottom: 19px; }
   .entity-pill b { max-width: 190px; }
   .search-empty { padding: 48px 18px; }
 }
 
 @media (max-width: 600px) {
-  .triple { grid-template-columns: 1fr; gap: 8px; }
-  .edge { padding-left: 10px; }
-  .edge svg { transform: rotate(90deg); }
-  .predicate { max-width: 220px; }
+  .graph-view { gap: 24px; }
+  .graph-cluster {
+    grid-template-columns: 1fr;
+    row-gap: 14px;
+  }
+  .graph-root::after { display: none; }
+  .graph-branches {
+    margin-left: 14px;
+    padding-left: 14px;
+    border-left: 1px solid var(--line-strong);
+  }
+  .graph-branch::before { left: -14px; width: 14px; }
+  .graph-branch:not(:last-child)::after { display: none; }
+  .predicate { max-width: 170px; }
   .chunk-snippet { max-height: 104px; }
   .pager { gap: 10px; }
   .pager-btn { padding: 0 15px; }
@@ -523,6 +577,5 @@ mark {
 
 @media (max-width: 380px) {
   .result-card { padding: 14px 13px; }
-  .memory-card { padding-left: 17px; }
   .pager-btn { padding: 0 13px; letter-spacing: 1px; }
 }

@@ -152,7 +152,7 @@ async function loadGraph(q: string): Promise<GraphBundle> {
 
   const relations = [...byId.values()]
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-    .slice(0, 4)
+    .slice(0, 12)
   return { relations, entities }
 }
 
@@ -200,7 +200,7 @@ export function Search({ user }: { user: Whoami }) {
     setDraft(qParam)
   }, [qParam])
 
-  // Focus the search input when arriving from a shortcut or the Overview CTA.
+  // Focus the search input when arriving from a shortcut or the Storage CTA.
   useEffect(() => {
     const state = location.state as { focusSearch?: boolean } | null
     if (state?.focusSearch) {
@@ -381,7 +381,7 @@ export function Search({ user }: { user: Whoami }) {
             type="search"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder={active ? 'Search' : 'Search everything'}
+            placeholder={active ? 'Search' : 'Search your memories'}
             aria-label="Search memories, relations and documents"
             autoComplete="off"
             spellCheck={false}
@@ -460,7 +460,7 @@ export function Search({ user }: { user: Whoami }) {
 
               {showGraph && (entities.length > 0 || relations.length > 0) && (
                 <ResultSection
-                  title="Graph"
+                  title="Knowledge graph"
                   count={relations.length + entities.length}
                 >
                   {entities.length > 0 && (
@@ -485,9 +485,9 @@ export function Search({ user }: { user: Whoami }) {
                       ))}
                     </div>
                   )}
-                  {relations.map((r, i) => (
-                    <RelationCard key={r.id} relation={r} terms={terms} index={i} />
-                  ))}
+                  {relations.length > 0 && (
+                    <KnowledgeGraph relations={relations} terms={terms} />
+                  )}
                 </ResultSection>
               )}
 
@@ -571,7 +571,6 @@ function MemoryCard({
       className={`result-card memory-card tint-${memory.kind}`}
       style={{ '--i': Math.min(index, 6) } as CSSProperties}
     >
-      <span className="card-rail" aria-hidden="true" />
       <div className="card-body">
         <div className="card-top">
           <span className={`kind-badge tint-${memory.kind}`}>
@@ -586,40 +585,104 @@ function MemoryCard({
   )
 }
 
-function RelationCard({
-  relation,
+type GraphValue = {
+  key: string
+  name: string
+}
+
+type GraphPredicate = {
+  key: string
+  label: string
+  values: GraphValue[]
+}
+
+type GraphSubject = {
+  key: string
+  name: string
+  predicates: GraphPredicate[]
+}
+
+function buildGraph(relations: GraphRelation[]): GraphSubject[] {
+  const subjects = new Map<string, GraphSubject>()
+  for (const relation of relations) {
+    const subjectName = relation.subject.name || 'Unknown entity'
+    const subjectKey = relation.subject.id || subjectName
+    let subject = subjects.get(subjectKey)
+    if (!subject) {
+      subject = { key: subjectKey, name: subjectName, predicates: [] }
+      subjects.set(subjectKey, subject)
+    }
+    let predicate = subject.predicates.find((p) => p.key === relation.predicate)
+    if (!predicate) {
+      predicate = {
+        key: relation.predicate,
+        label: prettyPredicate(relation.predicate),
+        values: [],
+      }
+      subject.predicates.push(predicate)
+    }
+    const objectName = relation.object.name || 'Unknown entity'
+    const objectKey = relation.object.id || objectName
+    if (!predicate.values.some((v) => v.key === objectKey)) {
+      predicate.values.push({ key: objectKey, name: objectName })
+    }
+  }
+  return [...subjects.values()]
+}
+
+function KnowledgeGraph({
+  relations,
   terms,
-  index,
 }: {
-  relation: GraphRelation
+  relations: GraphRelation[]
   terms: string[]
-  index: number
 }) {
-  const subject = relation.subject.name || 'Unknown entity'
-  const object = relation.object.name || 'Unknown entity'
-  const predicate = prettyPredicate(relation.predicate)
+  const subjects = buildGraph(relations)
   return (
-    <article
-      className="result-card relation-card tint-graph"
-      style={{ '--i': Math.min(index, 6) } as CSSProperties}
-    >
-      <div className="card-body">
-        <div className="triple" aria-label={`${subject} ${predicate} ${object}`}>
-          <span className="node">
-            <Highlight text={subject} terms={terms} />
-          </span>
-          <span className="edge">
-            <span className="predicate">
-              <Highlight text={predicate} terms={terms} />
+    <div className="graph-view" role="list" aria-label="Knowledge graph">
+      {subjects.map((subject, index) => (
+        <div
+          className="graph-cluster"
+          role="listitem"
+          key={subject.key}
+          style={{ '--i': Math.min(index, 6) } as CSSProperties}
+        >
+          <div className="graph-root" title={subject.name}>
+            <span className="graph-root-dot" aria-hidden="true" />
+            <span>
+              <Highlight text={subject.name} terms={terms} />
             </span>
-            <ArrowRight size={15} aria-hidden="true" />
-          </span>
-          <span className="node">
-            <Highlight text={object} terms={terms} />
-          </span>
+          </div>
+          <div className="graph-branches">
+            {subject.predicates.map((predicate) => (
+              <div
+                className="graph-branch"
+                key={predicate.key}
+                aria-label={`${subject.name} ${predicate.label} ${predicate.values
+                  .map((v) => v.name)
+                  .join(', ')}`}
+              >
+                <div className="graph-edge">
+                  <span className="predicate">
+                    <Highlight text={predicate.label} terms={terms} />
+                  </span>
+                  <ArrowRight size={14} aria-hidden="true" />
+                </div>
+                <div className="graph-values">
+                  {predicate.values.map((value) => (
+                    <div className="graph-value" key={value.key}>
+                      <span className="graph-leaf">
+                        <Highlight text={value.name} terms={terms} />
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
-      </div>
-    </article>
+      ))}
+    </div>
   )
 }
 

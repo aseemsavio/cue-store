@@ -90,26 +90,19 @@ test.describe('Cue Store web UI', () => {
     })
     expect(v2Res.status()).toBe(201)
 
-    await test.step('dashboard shows storage metrics and primary navigation', async () => {
+    await test.step('search landing is the default view and stays quiet until queried', async () => {
       await page.goto('/')
-      await expect(page).toHaveTitle('Overview · Cue Store')
+      await expect(page).toHaveTitle('Search · Cue Store')
       await expect(page.getByRole('link', { name: 'Cue Store' })).toBeVisible()
       await expect(page.locator('.topnav')).toHaveCount(0)
       await expect(page.locator('.bottomnav')).toHaveCount(0)
-      await expect(page.getByRole('link', { name: 'Overview', exact: true })).toHaveCount(0)
-      await expect(page.getByRole('link', { name: 'Search', exact: true })).toHaveCount(0)
       await expect(page.locator('.topbar').getByRole('button', { name: 'Users' })).toHaveCount(0)
-      await expect(page.locator('.dash-search')).toBeVisible()
-      await expect(page.getByRole('heading', { name: 'Overview' })).toHaveCount(0)
-      await expect(page.locator('.metric-card')).toHaveCount(6)
-      await expect(page.locator('[data-metric="memories"] .metric-value')).toHaveText(/[1-9]/)
-      await expect(page.locator('[data-metric="relations"] .metric-value')).toHaveText(/[1-9]/)
-      await expect(page.locator('[data-metric="vectors"] .metric-value')).toHaveText(/[1-9]/)
-      await expect(page.locator('[data-metric="documents"] .metric-value')).toHaveText(/[1-9]/)
-      await expect(page.locator('[data-metric="chunks"] .metric-value')).toHaveText(/[1-9]/)
-      await expect(page.locator('[data-metric="relations"]')).toContainText('Knowledge graph')
-      await expect(page.locator('.metric-note')).toHaveCount(0)
-      await expect(page.locator('.kind-grid')).toContainText('Facts')
+      const searchbox = page.getByRole('searchbox', { name: /search/i })
+      await expect(searchbox).toBeVisible()
+      await expect(searchbox).toHaveValue('')
+      await expect(page.locator('.result-card')).toHaveCount(0)
+      await expect(page.locator('.search-empty')).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeDisabled()
     })
 
     await test.step('theme toggle switches light and dark', async () => {
@@ -121,36 +114,51 @@ test.describe('Cue Store web UI', () => {
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
     })
 
-    await test.step('search is quiet until queried, then shows memories, documents and graph results', async () => {
-      await page.locator('.dash-search').click()
-      await page.waitForURL(/\/search$/)
-      await expect(page).toHaveTitle('Search · Cue Store')
-      await expect(page.getByRole('searchbox', { name: /search/i })).toBeFocused()
+    await test.step('user menu opens storage metrics and navigation returns to search', async () => {
+      await page.getByRole('button', { name: 'Account menu' }).click()
+      await page.locator('.menu').getByRole('button', { name: 'Storage' }).click()
+      await page.waitForURL(/\/storage$/)
+      await expect(page).toHaveTitle('Storage · Cue Store')
+      await expect(page.locator('.metric-card')).toHaveCount(6)
+      await expect(page.locator('[data-metric="memories"] .metric-value')).toHaveText(/[1-9]/)
+      await expect(page.locator('[data-metric="relations"] .metric-value')).toHaveText(/[1-9]/)
+      await expect(page.locator('[data-metric="vectors"] .metric-value')).toHaveText(/[1-9]/)
+      await expect(page.locator('[data-metric="documents"] .metric-value')).toHaveText(/[1-9]/)
+      await expect(page.locator('[data-metric="chunks"] .metric-value')).toHaveText(/[1-9]/)
+      await expect(page.locator('[data-metric="relations"]')).toContainText('Knowledge graph')
+      await expect(page.locator('.metric-note')).toHaveCount(0)
+      await expect(page.locator('.kind-grid')).toContainText('Facts')
 
       await page.getByRole('link', { name: 'Cue Store' }).click()
-      await page.waitForURL(/\/$/)
-      await expect(page).toHaveTitle('Overview · Cue Store')
-      await expect(page.locator('.metric-card')).toHaveCount(6)
-
-      await page.keyboard.press('/')
-      await page.waitForURL(/\/search$/)
+      await page.waitForURL((url) => url.pathname === '/' && url.search === '')
       await expect(page).toHaveTitle('Search · Cue Store')
+      const searchbox = page.getByRole('searchbox', { name: /search/i })
+      await expect(searchbox).toBeVisible()
 
+      await page.getByRole('button', { name: 'Account menu' }).click()
+      await page.locator('.menu').getByRole('button', { name: 'Storage' }).click()
+      await page.waitForURL(/\/storage$/)
+      await page.keyboard.press('/')
+      await page.waitForURL((url) => url.pathname === '/')
+      await expect(searchbox).toBeFocused()
+
+    })
+
+    await test.step('search shows memories, documents and graph results', async () => {
       const searchbox = page.getByRole('searchbox', { name: /search/i })
       await expect(searchbox).toBeVisible()
       await expect(searchbox).toBeFocused()
       await expect(page.locator('.result-card')).toHaveCount(0)
       await expect(page.locator('.search-empty')).toHaveCount(0)
 
-      await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeDisabled()
       await searchbox.fill(String(stamp))
       await page.waitForTimeout(400)
       await expect(page.locator('.result-card')).toHaveCount(0)
       await page.getByRole('button', { name: 'Search', exact: true }).click()
-      await page.waitForURL(new RegExp(`/search\\?q=${stamp}$`))
+      await page.waitForURL((url) => url.pathname === '/' && url.searchParams.get('q') === String(stamp))
       await expect(page.locator('.result-card.memory-card', { hasText: marker })).toBeVisible()
       await expect(page.locator('.result-card.chunk-card', { hasText: docTitle })).toBeVisible()
-      await expect(page.locator('.result-card.relation-card', { hasText: marker })).toBeVisible()
+      await expect(page.locator('.graph-view')).toContainText(marker)
 
       await page.reload()
       await expect(searchbox).toHaveValue(String(stamp))
@@ -159,10 +167,10 @@ test.describe('Cue Store web UI', () => {
 
     await test.step('search pagination and query are deep-linkable from the URL', async () => {
       const searchbox = page.getByRole('searchbox', { name: /search/i })
-      await page.goto('/search')
+      await page.goto('/')
       await searchbox.fill(pageStamp)
       await searchbox.press('Enter')
-      await page.waitForURL(/\/search\?q=/)
+      await page.waitForURL((url) => url.pathname === '/' && url.searchParams.get('q') === pageStamp)
       await expect(page.locator('.result-card.memory-card')).toHaveCount(10)
       await page.getByRole('button', { name: /Next/i }).click()
       await page.waitForURL(/[?&]page=2/)
@@ -180,8 +188,9 @@ test.describe('Cue Store web UI', () => {
       await expect(page.locator('.result-card.memory-card')).toHaveCount(10)
 
       await page.getByRole('link', { name: 'Cue Store' }).click()
-      await page.waitForURL(/\/$/)
-      await expect(page.locator('.metric-card')).toHaveCount(6)
+      await page.waitForURL((url) => url.pathname === '/' && url.search === '')
+      await expect(searchbox).toHaveValue('')
+      await expect(page.locator('.result-card')).toHaveCount(0)
     })
 
     await test.step('admin users list and impersonation banner', async () => {
@@ -197,7 +206,7 @@ test.describe('Cue Store web UI', () => {
         await impersonateButton.click()
         const banner = page.locator('.impbanner')
         await expect(banner).toBeVisible()
-        await expect(page.locator('.metric-card').first()).toBeVisible()
+        await expect(page.locator('.searchbar')).toBeVisible()
         await banner.getByRole('button', { name: 'Exit' }).click()
         await expect(page.locator('.impbanner')).toHaveCount(0)
       }
