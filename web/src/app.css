@@ -671,10 +671,20 @@ mark {
   height: 38px;
   font-size: 12px;
 }
+.gnode.is-neighbor .gnode-avatar {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 .gnode.is-selected .gnode-avatar,
 .g-inspector-head .gnode-avatar {
   background: var(--accent);
   color: var(--accent-ink);
+}
+.gnode.is-neighbor.pulse-a {
+  animation: gNodeLightA 0.36s var(--ease) both;
+}
+.gnode.is-neighbor.pulse-b {
+  animation: gNodeLightB 0.36s var(--ease) both;
 }
 .gnode-copy {
   flex: 1;
@@ -731,13 +741,28 @@ mark {
     stroke 0.15s var(--ease),
     stroke-width 0.15s var(--ease);
 }
-.gedge-path.is-hot,
-.gedge-path.is-selected {
+.gedge-path.is-hot {
   stroke: var(--accent);
   stroke-width: 1.75;
 }
-.gedge-path.is-selected {
+/* Lit relation: the accent stroke sweeps from source to destination in a quick flash. */
+.gedge-flow {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  pointer-events: none;
   filter: drop-shadow(0 0 5px var(--accent-soft));
+}
+.gedge-flow.is-selected.pulse-a,
+.gedge-flow.is-related.pulse-a {
+  animation: gEdgeFlowA 0.42s cubic-bezier(0.22, 0.9, 0.24, 1) both;
+}
+.gedge-flow.is-selected.pulse-b,
+.gedge-flow.is-related.pulse-b {
+  animation: gEdgeFlowB 0.42s cubic-bezier(0.22, 0.9, 0.24, 1) both;
 }
 .gedge-hit {
   pointer-events: stroke;
@@ -774,6 +799,104 @@ mark {
 }
 .graph-canvas[data-zoom="far"] .rel-label:not(.is-hot) {
   opacity: 0;
+}
+/* Highlighted predicates are rendered in the viewport portal above node cards,
+   so hide their in-edge copies to avoid duplicates. */
+.rel-label.is-selected,
+.rel-label.is-related {
+  display: none;
+}
+.rel-focus {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+.rel-focus .predicate {
+  display: inline-block;
+  max-width: none;
+  padding: 6px 12px;
+  font-size: 10px;
+  letter-spacing: 1.2px;
+  transform-origin: center;
+  animation: gLabelIn 0.18s var(--spring) both;
+}
+.rel-focus.is-selected .predicate {
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow:
+    0 0 0 4px var(--accent-soft),
+    0 12px 28px -12px rgba(0, 0, 0, 0.8);
+}
+.rel-focus.is-related .predicate {
+  padding: 5px 10px;
+  font-size: 9px;
+  background: color-mix(in srgb, var(--elev) 88%, var(--accent));
+  color: var(--accent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent),
+    0 0 0 3px var(--accent-soft),
+    0 10px 24px -14px rgba(0, 0, 0, 0.75);
+}
+
+@keyframes gNodeLightA {
+  0% {
+    background: var(--elev);
+    box-shadow:
+      inset 0 0 0 1px var(--line),
+      0 10px 24px -18px rgba(0, 0, 0, 0.75);
+  }
+  100% {
+    background: var(--surface);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--accent) 68%, transparent),
+      0 0 0 4px var(--accent-soft),
+      0 0 20px -4px var(--accent-soft),
+      0 8px 22px -18px rgba(0, 0, 0, 0.75);
+  }
+}
+@keyframes gNodeLightB {
+  0% {
+    background: var(--elev);
+    box-shadow:
+      inset 0 0 0 1px var(--line),
+      0 10px 24px -18px rgba(0, 0, 0, 0.75);
+  }
+  100% {
+    background: var(--surface);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--accent) 68%, transparent),
+      0 0 0 4px var(--accent-soft),
+      0 0 20px -4px var(--accent-soft),
+      0 8px 22px -18px rgba(0, 0, 0, 0.75);
+  }
+}
+@keyframes gEdgeFlowA {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes gEdgeFlowB {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes gLabelIn {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.82);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 
 /* Overlays */
