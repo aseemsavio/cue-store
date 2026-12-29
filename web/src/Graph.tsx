@@ -21,6 +21,7 @@ import {
   Position,
   ReactFlow,
   ReactFlowProvider,
+  ViewportPortal,
   useReactFlow,
   useViewport,
   type Edge,
@@ -137,6 +138,34 @@ function hashEdgeId(value: string): number {
   return sum
 }
 
+function pulseClass(tick: number): string {
+  return tick % 2 === 0 ? 'pulse-a' : 'pulse-b'
+}
+
+function relationLabelPoint(
+  relation: RelationMeta,
+  positions: Map<string, LayoutPoint>,
+): { x: number; y: number } | null {
+  const source = positions.get(relation.source)
+  const target = positions.get(relation.target)
+  if (!source || !target) return null
+  const sourceX = source.x + NODE_W / 2
+  const sourceY = source.y + NODE_H / 2
+  const targetX = target.x + NODE_W / 2
+  const targetY = target.y + NODE_H / 2
+  const dx = targetX - sourceX
+  const dy = targetY - sourceY
+  const length = Math.hypot(dx, dy) || 1
+  const sign = hashEdgeId(`rel:${relation.id}`) % 2 === 0 ? 1 : -1
+  const bend = Math.min(78, length * 0.12) * sign
+  const cx = (sourceX + targetX) / 2 - (dy / length) * bend
+  const cy = (sourceY + targetY) / 2 + (dx / length) * bend
+  return {
+    x: 0.25 * sourceX + 0.5 * cx + 0.25 * targetX,
+    y: 0.25 * sourceY + 0.5 * cy + 0.25 * targetY,
+  }
+}
+
 // ---------------- custom nodes & edges ----------------
 
 type EntityNodeData = {
@@ -145,13 +174,19 @@ type EntityNodeData = {
   degree: number
   loading: boolean
   selected: boolean
+  neighbor: boolean
+  pulse: number
 }
 
 type EntityNode = Node<EntityNodeData, 'entity'>
 
 const EntityNodeView = memo(function EntityNodeView({ data }: NodeProps<EntityNode>) {
   return (
-    <div className={`gnode ${data.selected ? 'is-selected' : ''} ${data.loading ? 'is-loading' : ''}`}>
+    <div
+      className={`gnode ${data.selected ? 'is-selected' : ''} ${
+        data.neighbor ? `is-neighbor ${pulseClass(data.pulse)}` : ''
+      } ${data.loading ? 'is-loading' : ''}`}
+    >
       <span className="gnode-avatar" aria-hidden="true">
         {initialsOf(data.name)}
       </span>
@@ -176,6 +211,8 @@ type RelationEdgeData = {
   id: string
   predicate: string
   selected: boolean
+  related: boolean
+  pulse: number
 }
 
 type RelationEdge = Edge<RelationEdgeData, 'relation'>
@@ -199,14 +236,24 @@ const RelationEdgeView = memo(function RelationEdgeView({
   const labelX = 0.25 * sourceX + 0.5 * cx + 0.25 * targetX
   const labelY = 0.25 * sourceY + 0.5 * cy + 0.25 * targetY
   const path = `M ${sourceX},${sourceY} Q ${cx},${cy} ${targetX},${targetY}`
-  const active = Boolean(data?.selected) || hot
+  const selected = Boolean(data?.selected)
+  const related = Boolean(data?.related)
+  const active = selected || related || hot
+  const pulse = selected || related ? pulseClass(data?.pulse ?? 0) : ''
 
   return (
     <>
       <path
         d={path}
-        className={`gedge-path ${data?.selected ? 'is-selected' : ''} ${hot ? 'is-hot' : ''}`}
+        className={`gedge-path ${hot ? 'is-hot' : ''}`}
       />
+      {(selected || related) && (
+        <path
+          d={path}
+          pathLength={1}
+          className={`gedge-flow ${selected ? 'is-selected' : 'is-related'} ${pulse}`}
+        />
+      )}
       <path
         d={path}
         className="gedge-hit"
@@ -218,7 +265,9 @@ const RelationEdgeView = memo(function RelationEdgeView({
       />
       <EdgeLabelRenderer>
         <div
-          className={`rel-label ${active ? 'is-hot' : ''}`}
+          className={`rel-label ${active ? 'is-hot' : ''} ${selected ? 'is-selected' : ''} ${
+            related ? 'is-related' : ''
+          }`}
           style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
         >
           {prettyPredicate(data?.predicate ?? '')}
@@ -357,6 +406,7 @@ function GraphCanvas() {
 
   const selectedIdRef = useRef<string | null>(null)
   const selectedRelRef = useRef<string | null>(null)
+  const focusTickRef = useRef(0)
   const queueRef = useRef<string[]>([])
   const activeRef = useRef(0)
   const pumpRef = useRef<() => void>(() => {})
@@ -404,11 +454,34 @@ function GraphCanvas() {
 
   const commit = useCallback(() => {
     const store = storeRef.current
+    const selectedId = selectedIdRef.current
+    const selectedRelId = selectedRelRef.current
+    const pulse = focusTickRef.current
     const degree = new Map<string, number>()
     for (const relation of store.relations.values()) {
       degree.set(relation.source, (degree.get(relation.source) ?? 0) + 1)
       degree.set(relation.target, (degree.get(relation.target) ?? 0) + 1)
     }
+
+    // Focus is strictly first-level: direct neighbors of a selected entity,
+    // or the two endpoints of a selected relation.
+    const neighbors = new Set<string>()
+    const relatedEdges = new Set<string>()
+    if (selectedId) {
+      for (const [id, relation] of store.relations) {
+        if (relation.source !== selectedId && relation.target !== selectedId) continue
+        relatedEdges.add(id)
+        if (relation.source !== selectedId) neighbors.add(relation.source)
+        if (relation.target !== selectedId) neighbors.add(relation.target)
+      }
+    } else if (selectedRelId) {
+      const relation = store.relations.get(selectedRelId)
+      if (relation) {
+        neighbors.add(relation.source)
+        neighbors.add(relation.target)
+      }
+    }
+
     const nextNodes: EntityNode[] = []
     for (const [id, entity] of store.entities) {
       const position = store.positions.get(id)
@@ -422,7 +495,9 @@ function GraphCanvas() {
           type: entity.type,
           degree: degree.get(id) ?? 0,
           loading: store.loading.has(id),
-          selected: selectedIdRef.current === id,
+          selected: selectedId === id,
+          neighbor: neighbors.has(id) && selectedId !== id,
+          pulse,
         },
         draggable: false,
         selectable: false,
@@ -439,7 +514,9 @@ function GraphCanvas() {
         data: {
           id,
           predicate: relation.predicate,
-          selected: selectedRelRef.current === id,
+          selected: selectedRelId === id,
+          related: selectedId !== null && relatedEdges.has(id),
+          pulse,
         },
         selectable: false,
       })
@@ -650,6 +727,7 @@ function GraphCanvas() {
     if (!selectedIdRef.current && !selectedRelRef.current) return
     selectedIdRef.current = null
     selectedRelRef.current = null
+    focusTickRef.current += 1
     setSelectedId(null)
     setSelectedRelId(null)
     setDetail(null)
@@ -690,6 +768,7 @@ function GraphCanvas() {
     if (!store.entities.has(id)) return
     selectedIdRef.current = id
     selectedRelRef.current = null
+    focusTickRef.current += 1
     setSelectedId(id)
     setSelectedRelId(null)
     store.failed.delete(id)
@@ -779,6 +858,7 @@ function GraphCanvas() {
     if (!relationId) return
     selectedIdRef.current = null
     selectedRelRef.current = relationId
+    focusTickRef.current += 1
     setSelectedId(null)
     setSelectedRelId(relationId)
     setDetail(null)
@@ -803,6 +883,22 @@ function GraphCanvas() {
   const store = storeRef.current
   const selectedEntity = selectedId ? store.entities.get(selectedId) : undefined
   const selectedRelation = selectedRelId ? store.relations.get(selectedRelId) : undefined
+  const focusLabels: Array<{
+    relation: RelationMeta
+    point: { x: number; y: number }
+    kind: 'selected' | 'related'
+  }> = []
+  if (selectedEntity) {
+    for (const relation of store.relations.values()) {
+      if (relation.source !== selectedEntity.id && relation.target !== selectedEntity.id) continue
+      const point = relationLabelPoint(relation, store.positions)
+      if (point) focusLabels.push({ relation, point, kind: 'related' })
+    }
+  } else if (selectedRelation) {
+    const point = relationLabelPoint(selectedRelation, store.positions)
+    if (point) focusLabels.push({ relation: selectedRelation, point, kind: 'selected' })
+  }
+  const focusTick = focusTickRef.current
   const selectedEntityLinks = selectedEntity
     ? [...store.relations.values()].filter(
         (relation) =>
@@ -855,6 +951,17 @@ function GraphCanvas() {
           color="var(--line-strong)"
           bgColor="transparent"
         />
+        <ViewportPortal>
+          {focusLabels.map(({ relation, point, kind }) => (
+            <div
+              key={`focus-label-${kind}-${relation.id}-${focusTick}`}
+              className={`rel-focus ${kind === 'selected' ? 'is-selected' : 'is-related'}`}
+              style={{ transform: `translate(${point.x}px, ${point.y}px)` }}
+            >
+              <span className="predicate">{prettyPredicate(relation.predicate)}</span>
+            </div>
+          ))}
+        </ViewportPortal>
       </ReactFlow>
 
       {phase === 'loading' && (
