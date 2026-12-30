@@ -47,9 +47,13 @@ import {
   NODE_W,
   layoutFocus,
   layoutInitial,
+  layoutRelationGeometry,
   placeNewNodes,
   type LayoutEdge,
   type LayoutPoint,
+  type RelationGeometry,
+  type RelationGeometryInput,
+  type RelationGeometryKind,
 } from './graphLayout'
 
 const MAX_CONCURRENT = 2
@@ -134,38 +138,8 @@ function formatDate(value: string | null | undefined): string {
   return date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
-function hashEdgeId(value: string): number {
-  let sum = 0
-  for (let i = 0; i < value.length; i++) sum = (sum + value.charCodeAt(i) * (i + 1)) % 997
-  return sum
-}
-
 function pulseClass(tick: number): string {
   return tick % 2 === 0 ? 'pulse-a' : 'pulse-b'
-}
-
-function relationLabelPoint(
-  relation: RelationMeta,
-  positions: Map<string, LayoutPoint>,
-): { x: number; y: number } | null {
-  const source = positions.get(relation.source)
-  const target = positions.get(relation.target)
-  if (!source || !target) return null
-  const sourceX = source.x + NODE_W / 2
-  const sourceY = source.y + NODE_H / 2
-  const targetX = target.x + NODE_W / 2
-  const targetY = target.y + NODE_H / 2
-  const dx = targetX - sourceX
-  const dy = targetY - sourceY
-  const length = Math.hypot(dx, dy) || 1
-  const sign = hashEdgeId(`rel:${relation.id}`) % 2 === 0 ? 1 : -1
-  const bend = Math.min(78, length * 0.12) * sign
-  const cx = (sourceX + targetX) / 2 - (dy / length) * bend
-  const cy = (sourceY + targetY) / 2 + (dx / length) * bend
-  return {
-    x: 0.25 * sourceX + 0.5 * cx + 0.25 * targetX,
-    y: 0.25 * sourceY + 0.5 * cy + 0.25 * targetY,
-  }
 }
 
 // ---------------- custom nodes & edges ----------------
@@ -215,12 +189,15 @@ type RelationEdgeData = {
   selected: boolean
   related: boolean
   pulse: number
+  path: string
+  labelX: number
+  labelY: number
+  labelVisible: boolean
 }
 
 type RelationEdge = Edge<RelationEdgeData, 'relation'>
 
 const RelationEdgeView = memo(function RelationEdgeView({
-  id,
   sourceX,
   sourceY,
   targetX,
@@ -228,16 +205,9 @@ const RelationEdgeView = memo(function RelationEdgeView({
   data,
 }: EdgeProps<RelationEdge>) {
   const [hot, setHot] = useState(false)
-  const dx = targetX - sourceX
-  const dy = targetY - sourceY
-  const length = Math.hypot(dx, dy) || 1
-  const sign = hashEdgeId(id) % 2 === 0 ? 1 : -1
-  const bend = Math.min(78, length * 0.12) * sign
-  const cx = (sourceX + targetX) / 2 - (dy / length) * bend
-  const cy = (sourceY + targetY) / 2 + (dx / length) * bend
-  const labelX = 0.25 * sourceX + 0.5 * cx + 0.25 * targetX
-  const labelY = 0.25 * sourceY + 0.5 * cy + 0.25 * targetY
-  const path = `M ${sourceX},${sourceY} Q ${cx},${cy} ${targetX},${targetY}`
+  const path = data?.path || `M ${sourceX},${sourceY} L ${targetX},${targetY}`
+  const labelX = data?.labelX ?? (sourceX + targetX) / 2
+  const labelY = data?.labelY ?? (sourceY + targetY) / 2
   const selected = Boolean(data?.selected)
   const related = Boolean(data?.related)
   const active = selected || related || hot
@@ -265,16 +235,18 @@ const RelationEdgeView = memo(function RelationEdgeView({
         onMouseEnter={() => setHot(true)}
         onMouseLeave={() => setHot(false)}
       />
-      <EdgeLabelRenderer>
-        <div
-          className={`rel-label ${active ? 'is-hot' : ''} ${selected ? 'is-selected' : ''} ${
-            related ? 'is-related' : ''
-          }`}
-          style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
-        >
-          {prettyPredicate(data?.predicate ?? '')}
-        </div>
-      </EdgeLabelRenderer>
+      {data?.labelVisible !== false && (
+        <EdgeLabelRenderer>
+          <div
+            className={`rel-label ${active ? 'is-hot' : ''} ${selected ? 'is-selected' : ''} ${
+              related ? 'is-related' : ''
+            }`}
+            style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
+          >
+            {prettyPredicate(data?.predicate ?? '')}
+          </div>
+        </EdgeLabelRenderer>
+      )}
     </>
   )
 })
@@ -411,7 +383,7 @@ function GraphCanvas() {
   const selectedRelRef = useRef<string | null>(null)
   const focusTickRef = useRef(0)
   const focusIdRef = useRef<string | null>(null)
-  const focusedPositionsRef = useRef<Map<string, LayoutPoint> | null>(null)
+  const relationGeometryRef = useRef<Map<string, RelationGeometry>>(new Map())
   const leavingRef = useRef(false)
   const exitFocusRef = useRef<() => void>(() => {})
   const savedViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(null)
@@ -517,7 +489,25 @@ function GraphCanvas() {
       focusedEdges = focusEdgeIds
       focusPositions = layoutFocus(focusedId, [...focusNeighbors])
     }
-    focusedPositionsRef.current = focusPositions
+
+    const effectivePositions = focusPositions ?? store.positions
+    const relationInputs: RelationGeometryInput[] = []
+    for (const [id, relation] of store.relations) {
+      if (focusedEdges && !focusedEdges.has(id)) continue
+      if (!store.entities.has(relation.source) || !store.entities.has(relation.target)) continue
+      let kind: RelationGeometryKind = 'normal'
+      if (selectedRelId === id) kind = 'selected'
+      else if (selectedId && relatedEdges.has(id)) kind = 'related'
+      relationInputs.push({
+        id,
+        source: relation.source,
+        target: relation.target,
+        label: prettyPredicate(relation.predicate),
+        kind,
+      })
+    }
+    const geometry = layoutRelationGeometry(relationInputs, effectivePositions)
+    relationGeometryRef.current = geometry
 
     const nextNodes: EntityNode[] = []
     for (const [id, entity] of store.entities) {
@@ -546,6 +536,7 @@ function GraphCanvas() {
     for (const [id, relation] of store.relations) {
       if (focusedEdges && !focusedEdges.has(id)) continue
       if (!store.entities.has(relation.source) || !store.entities.has(relation.target)) continue
+      const edgeGeometry = geometry.get(id)
       nextEdges.push({
         id: `rel:${id}`,
         source: relation.source,
@@ -557,6 +548,10 @@ function GraphCanvas() {
           selected: selectedRelId === id,
           related: selectedId !== null && relatedEdges.has(id),
           pulse,
+          path: edgeGeometry?.path ?? '',
+          labelX: edgeGeometry?.labelX ?? 0,
+          labelY: edgeGeometry?.labelY ?? 0,
+          labelVisible: edgeGeometry?.labelVisible ?? false,
         },
         selectable: false,
       })
@@ -1028,7 +1023,7 @@ function GraphCanvas() {
   const store = storeRef.current
   const selectedEntity = selectedId ? store.entities.get(selectedId) : undefined
   const selectedRelation = selectedRelId ? store.relations.get(selectedRelId) : undefined
-  const labelPositions = focusedPositionsRef.current ?? store.positions
+  const relationGeometry = relationGeometryRef.current
   const focusLabels: Array<{
     relation: RelationMeta
     point: { x: number; y: number }
@@ -1037,12 +1032,23 @@ function GraphCanvas() {
   if (selectedEntity) {
     for (const relation of store.relations.values()) {
       if (relation.source !== selectedEntity.id && relation.target !== selectedEntity.id) continue
-      const point = relationLabelPoint(relation, labelPositions)
-      if (point) focusLabels.push({ relation, point, kind: 'related' })
+      const geometry = relationGeometry.get(relation.id)
+      if (!geometry?.labelVisible) continue
+      focusLabels.push({
+        relation,
+        point: { x: geometry.labelX, y: geometry.labelY },
+        kind: 'related',
+      })
     }
   } else if (selectedRelation) {
-    const point = relationLabelPoint(selectedRelation, labelPositions)
-    if (point) focusLabels.push({ relation: selectedRelation, point, kind: 'selected' })
+    const geometry = relationGeometry.get(selectedRelation.id)
+    if (geometry?.labelVisible) {
+      focusLabels.push({
+        relation: selectedRelation,
+        point: { x: geometry.labelX, y: geometry.labelY },
+        kind: 'selected',
+      })
+    }
   }
   const focusTick = focusTickRef.current
   const selectedEntityLinks = selectedEntity

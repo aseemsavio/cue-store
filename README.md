@@ -17,7 +17,7 @@ One query blends memories, graph relations, and document passages:
 
 ![Cue Store unified search](docs/screenshots/search.png)
 
-Temporal knowledge graph with focus mode, entity inspection, and lazy traversal:
+Temporal knowledge graph in the Global view across spaces, with entity inspection, focus mode, and lazy traversal:
 
 ![Cue Store knowledge graph](docs/screenshots/graph.png)
 

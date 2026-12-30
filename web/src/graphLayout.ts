@@ -7,11 +7,33 @@ export const NODE_H = 56
 const IDEAL_EDGE = 310
 const MIN_GAP = 252
 const RING_STEP = 300
+const NODE_CLEARANCE = 32
+const LABEL_GAP = 8
+const EDGE_NODE_PAD = 10
 
 export type LayoutPoint = { x: number; y: number }
 export type LayoutEdge = { source: string; target: string }
 
 type Center = { x: number; y: number }
+
+type Box = { id?: string; x: number; y: number; w: number; h: number }
+
+export type RelationGeometryKind = 'normal' | 'related' | 'selected'
+
+export type RelationGeometryInput = {
+  id: string
+  source: string
+  target: string
+  label: string
+  kind: RelationGeometryKind
+}
+
+export type RelationGeometry = {
+  path: string
+  labelX: number
+  labelY: number
+  labelVisible: boolean
+}
 
 function hashString(value: string): number {
   let h = 2166136261
@@ -28,6 +50,64 @@ function toCenter(point: LayoutPoint): Center {
 
 function toTopLeft(center: Center): LayoutPoint {
   return { x: center.x - NODE_W / 2, y: center.y - NODE_H / 2 }
+}
+
+/** Push nodes apart until their cards no longer overlap, keeping the existing order. */
+function resolveNodeOverlaps(
+  ids: string[],
+  centers: Map<string, Center>,
+  movable: Set<string>,
+  clearance = NODE_CLEARANCE,
+): void {
+  if (ids.length < 2) return
+  const minDx = NODE_W + clearance
+  const minDy = NODE_H + clearance
+  for (let iter = 0; iter < 220; iter++) {
+    let moved = false
+    for (let i = 0; i < ids.length; i++) {
+      const a = ids[i]
+      const ca = centers.get(a)
+      if (!ca) continue
+      const aMovable = movable.has(a)
+      for (let j = i + 1; j < ids.length; j++) {
+        const b = ids[j]
+        const bMovable = movable.has(b)
+        if (!aMovable && !bMovable) continue
+        const cb = centers.get(b)
+        if (!cb) continue
+        const dx = cb.x - ca.x
+        const dy = cb.y - ca.y
+        const overlapX = minDx - Math.abs(dx)
+        const overlapY = minDy - Math.abs(dy)
+        if (overlapX <= 0 || overlapY <= 0) continue
+        moved = true
+        const dirX = dx >= 0 ? 1 : -1
+        const dirY = dy >= 0 ? 1 : -1
+        if (overlapX <= overlapY) {
+          const push = overlapX + 0.5
+          if (aMovable && bMovable) {
+            ca.x -= dirX * push * 0.5
+            cb.x += dirX * push * 0.5
+          } else if (aMovable) {
+            ca.x -= dirX * push
+          } else {
+            cb.x += dirX * push
+          }
+        } else {
+          const push = overlapY + 0.5
+          if (aMovable && bMovable) {
+            ca.y -= dirY * push * 0.5
+            cb.y += dirY * push * 0.5
+          } else if (aMovable) {
+            ca.y -= dirY * push
+          } else {
+            cb.y += dirY * push
+          }
+        }
+      }
+    }
+    if (!moved) break
+  }
 }
 
 function buildAdjacency(
@@ -150,6 +230,9 @@ function relaxComponent(
       c.y += Math.max(-48, Math.min(48, v.y))
     }
   }
+
+  // Remove any remaining card overlaps after the force pass.
+  resolveNodeOverlaps(comp, centers, new Set(comp))
 
   // Re-center the component around its centroid.
   let sumX = 0
@@ -441,8 +524,294 @@ export function placeNewNodes(
     }
   }
 
+  resolveNodeOverlaps([...placedCenters.keys()], placedCenters, newSet)
+
   for (const id of uniqueNew) {
     result.set(id, toTopLeft(placedCenters.get(id)!))
+  }
+  return result
+}
+
+// ---------------- relation routing & label placement ----------------
+
+function hashRelationId(value: string): number {
+  let sum = 0
+  for (let i = 0; i < value.length; i++) sum = (sum + value.charCodeAt(i) * (i + 1)) % 997
+  return sum
+}
+
+function controlPoint(source: Center, target: Center, bend: number): Center {
+  const dx = target.x - source.x
+  const dy = target.y - source.y
+  const length = Math.hypot(dx, dy) || 1
+  return {
+    x: (source.x + target.x) / 2 - (dy / length) * bend,
+    y: (source.y + target.y) / 2 + (dx / length) * bend,
+  }
+}
+
+function quadPoint(source: Center, control: Center, target: Center, t: number): Center {
+  const inv = 1 - t
+  return {
+    x: inv * inv * source.x + 2 * inv * t * control.x + t * t * target.x,
+    y: inv * inv * source.y + 2 * inv * t * control.y + t * t * target.y,
+  }
+}
+
+function labelSize(text: string, kind: RelationGeometryKind): { w: number; h: number } {
+  const length = Math.max(1, text.length)
+  if (kind === 'selected') return { w: length * 9 + 32, h: 28 }
+  if (kind === 'related') return { w: length * 8.4 + 28, h: 24 }
+  return { w: length * 7.8 + 22, h: 20 }
+}
+
+function addBoxToGrid(grid: Map<string, Box[]>, box: Box, cell: number): void {
+  const minX = Math.floor((box.x - box.w / 2) / cell)
+  const maxX = Math.floor((box.x + box.w / 2) / cell)
+  const minY = Math.floor((box.y - box.h / 2) / cell)
+  const maxY = Math.floor((box.y + box.h / 2) / cell)
+  for (let cy = minY; cy <= maxY; cy++) {
+    for (let cx = minX; cx <= maxX; cx++) {
+      const key = `${cx}:${cy}`
+      let list = grid.get(key)
+      if (!list) {
+        list = []
+        grid.set(key, list)
+      }
+      list.push(box)
+    }
+  }
+}
+
+function queryGrid(
+  grid: Map<string, Box[]>,
+  box: Box,
+  cell: number,
+  gap: number,
+): Box[] {
+  const minX = Math.floor((box.x - box.w / 2 - gap) / cell)
+  const maxX = Math.floor((box.x + box.w / 2 + gap) / cell)
+  const minY = Math.floor((box.y - box.h / 2 - gap) / cell)
+  const maxY = Math.floor((box.y + box.h / 2 + gap) / cell)
+  const out: Box[] = []
+  const seen = new Set<Box>()
+  for (let cy = minY; cy <= maxY; cy++) {
+    for (let cx = minX; cx <= maxX; cx++) {
+      const list = grid.get(`${cx}:${cy}`)
+      if (!list) continue
+      for (const item of list) {
+        if (seen.has(item)) continue
+        seen.add(item)
+        out.push(item)
+      }
+    }
+  }
+  return out
+}
+
+function boxesOverlap(a: Box, b: Box, gap: number): boolean {
+  return (
+    Math.abs(a.x - b.x) * 2 < a.w + b.w + gap * 2 &&
+    Math.abs(a.y - b.y) * 2 < a.h + b.h + gap * 2
+  )
+}
+
+function segmentHitsBox(a: Center, b: Center, box: Box, pad: number): boolean {
+  const minX = box.x - box.w / 2 - pad
+  const maxX = box.x + box.w / 2 + pad
+  const minY = box.y - box.h / 2 - pad
+  const maxY = box.y + box.h / 2 + pad
+  let t0 = 0
+  let t1 = 1
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const clip = (p: number, q: number): boolean => {
+    if (p === 0) return q >= 0
+    const r = q / p
+    if (p < 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+    return true
+  }
+  return (
+    clip(-dx, a.x - minX) &&
+    clip(dx, maxX - a.x) &&
+    clip(-dy, a.y - minY) &&
+    clip(dy, maxY - a.y)
+  )
+}
+
+const KIND_PRIORITY: Record<RelationGeometryKind, number> = {
+  normal: 1,
+  related: 2,
+  selected: 3,
+}
+
+/**
+ * Route every relation around node cards and place its label where it does not
+ * touch a card or another label. Unplaced labels stay hidden instead of overlapping.
+ */
+export function layoutRelationGeometry(
+  inputs: RelationGeometryInput[],
+  positions: Map<string, LayoutPoint>,
+): Map<string, RelationGeometry> {
+  const result = new Map<string, RelationGeometry>()
+  const NODE_CELL = 220
+  const LABEL_CELL = 200
+  const nodeBoxes: Box[] = [...positions.entries()].map(([id, point]) => ({
+    id,
+    x: point.x + NODE_W / 2,
+    y: point.y + NODE_H / 2,
+    w: NODE_W,
+    h: NODE_H,
+  }))
+  const nodeGrid = new Map<string, Box[]>()
+  for (const box of nodeBoxes) addBoxToGrid(nodeGrid, box, NODE_CELL)
+
+  type Route = { source: Center; control: Center; target: Center; path: string }
+  const routes = new Map<string, Route>()
+
+  const curveHitsNode = (route: Route, relation: RelationGeometryInput): number => {
+    const steps = 32
+    let hits = 0
+    let previous = route.source
+    for (let step = 1; step <= steps; step++) {
+      const current = quadPoint(route.source, route.control, route.target, step / steps)
+      const segmentBox: Box = {
+        x: (previous.x + current.x) / 2,
+        y: (previous.y + current.y) / 2,
+        w: Math.abs(current.x - previous.x),
+        h: Math.abs(current.y - previous.y),
+      }
+      let collides = false
+      for (const box of queryGrid(nodeGrid, segmentBox, NODE_CELL, EDGE_NODE_PAD)) {
+        if (box.id === relation.source || box.id === relation.target) continue
+        if (segmentHitsBox(previous, current, box, EDGE_NODE_PAD)) {
+          collides = true
+          break
+        }
+      }
+      if (collides) hits++
+      previous = current
+    }
+    return hits
+  }
+
+  for (const relation of inputs) {
+    const sourcePos = positions.get(relation.source)
+    const targetPos = positions.get(relation.target)
+    if (!sourcePos || !targetPos || relation.source === relation.target) continue
+    const source = toCenter(sourcePos)
+    const target = toCenter(targetPos)
+    const dx = target.x - source.x
+    const dy = target.y - source.y
+    const length = Math.hypot(dx, dy) || 1
+    const sign = hashRelationId(`rel:${relation.id}`) % 2 === 0 ? 1 : -1
+    const natural = Math.min(78, length * 0.12) * sign
+    const bends: number[] = []
+    const addBend = (value: number) => {
+      if (!bends.some((existing) => Math.abs(existing - value) < 0.01)) bends.push(value)
+    }
+    addBend(natural)
+    addBend(-natural)
+    addBend(0)
+    for (const magnitude of [40, 80, 130, 190, 260]) {
+      addBend(sign * magnitude)
+      addBend(-sign * magnitude)
+    }
+    const makeRoute = (bend: number): Route => {
+      const control = controlPoint(source, target, bend)
+      return {
+        source,
+        control,
+        target,
+        path: `M ${source.x},${source.y} Q ${control.x},${control.y} ${target.x},${target.y}`,
+      }
+    }
+    const naturalRoute = makeRoute(natural)
+    let chosen: Route | null = null
+    for (const bend of bends) {
+      const route = makeRoute(bend)
+      if (curveHitsNode(route, relation) === 0) {
+        chosen = route
+        break
+      }
+    }
+    routes.set(relation.id, chosen ?? naturalRoute)
+  }
+
+  const labelGrid = new Map<string, Box[]>()
+  const ordered = inputs
+    .filter((relation) => routes.has(relation.id))
+    .sort((a, b) => {
+      const priority = KIND_PRIORITY[b.kind] - KIND_PRIORITY[a.kind]
+      if (priority !== 0) return priority
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+    })
+
+  const tOffsets = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82]
+  const offsets = [0, 22, -22, 44, -44, 72, -72, 104, -104, 142, -142, 188, -188]
+
+  for (const relation of ordered) {
+    const route = routes.get(relation.id)
+    if (!route) continue
+    const size = labelSize(relation.label, relation.kind)
+    const edgeLength =
+      Math.hypot(route.target.x - route.source.x, route.target.y - route.source.y) || 1
+    const candidates: Array<{ x: number; y: number; score: number }> = []
+    const c1x = route.control.x - route.source.x
+    const c1y = route.control.y - route.source.y
+    const c2x = route.target.x - route.control.x
+    const c2y = route.target.y - route.control.y
+    for (const t of tOffsets) {
+      const point = quadPoint(route.source, route.control, route.target, t)
+      const tx = 2 * (1 - t) * c1x + 2 * t * c2x
+      const ty = 2 * (1 - t) * c1y + 2 * t * c2y
+      const tlen = Math.hypot(tx, ty) || 1
+      const nx = -ty / tlen
+      const ny = tx / tlen
+      for (const offset of offsets) {
+        candidates.push({
+          x: point.x + nx * offset,
+          y: point.y + ny * offset,
+          score: Math.abs(t - 0.5) * edgeLength * 1.8 + Math.abs(offset),
+        })
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score)
+
+    let placed: { x: number; y: number } | null = null
+    for (const candidate of candidates) {
+      const box: Box = { x: candidate.x, y: candidate.y, w: size.w, h: size.h }
+      let blocked = false
+      for (const nodeBox of queryGrid(nodeGrid, box, NODE_CELL, LABEL_GAP)) {
+        if (boxesOverlap(box, nodeBox, LABEL_GAP)) {
+          blocked = true
+          break
+        }
+      }
+      if (blocked) continue
+      for (const other of queryGrid(labelGrid, box, LABEL_CELL, LABEL_GAP)) {
+        if (boxesOverlap(box, other, LABEL_GAP)) {
+          blocked = true
+          break
+        }
+      }
+      if (blocked) continue
+      placed = candidate
+      addBoxToGrid(labelGrid, box, LABEL_CELL)
+      break
+    }
+    result.set(relation.id, {
+      path: route.path,
+      labelX: placed?.x ?? 0,
+      labelY: placed?.y ?? 0,
+      labelVisible: placed !== null,
+    })
   }
   return result
 }
