@@ -162,6 +162,11 @@ input { font: inherit; color: var(--ink); }
 .btn.primary:hover { background: var(--accent-hover); box-shadow: 0 0 0 5px var(--accent-soft); }
 .btn.ghost { background: color-mix(in srgb, var(--surface) 58%, transparent); box-shadow: none; }
 .btn.ghost:hover { background: var(--surface-2); box-shadow: 0 0 0 5px var(--accent-soft); }
+.btn.danger { background: color-mix(in srgb, var(--danger) 18%, var(--surface)); color: var(--danger); }
+.btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 28%, var(--surface));
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--danger) 12%, transparent);
+}
 .btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
 
 /* account menu */

@@ -24,7 +24,7 @@ export type RelationGeometryInput = {
   id: string
   source: string
   target: string
-  label: string
+  labels: string[]
   kind: RelationGeometryKind
 }
 
@@ -558,11 +558,94 @@ function quadPoint(source: Center, control: Center, target: Center, t: number): 
   }
 }
 
-function labelSize(text: string, kind: RelationGeometryKind): { w: number; h: number } {
-  const length = Math.max(1, text.length)
-  if (kind === 'selected') return { w: length * 9 + 32, h: 28 }
-  if (kind === 'related') return { w: length * 8.4 + 28, h: 24 }
-  return { w: length * 7.8 + 22, h: 20 }
+function pointInsideCard(point: Center, card: Center, pad: number): boolean {
+  return (
+    Math.abs(point.x - card.x) <= NODE_W / 2 + pad &&
+    Math.abs(point.y - card.y) <= NODE_H / 2 + pad
+  )
+}
+
+/** Trim the center-to-center curve so its ends sit at the node card edges. */
+function visibleCurvePath(source: Center, control: Center, target: Center): string {
+  const steps = 64
+  const pad = 2
+  let tStart = 0
+  for (let i = 1; i <= steps; i++) {
+    const point = quadPoint(source, control, target, i / steps)
+    if (pointInsideCard(point, source, pad)) continue
+    let lo = (i - 1) / steps
+    let hi = i / steps
+    for (let k = 0; k < 12; k++) {
+      const mid = (lo + hi) / 2
+      if (pointInsideCard(quadPoint(source, control, target, mid), source, pad)) lo = mid
+      else hi = mid
+    }
+    tStart = hi
+    break
+  }
+  let tEnd = 1
+  for (let i = steps - 1; i >= 0; i--) {
+    const point = quadPoint(source, control, target, i / steps)
+    if (pointInsideCard(point, target, pad)) continue
+    let lo = i / steps
+    let hi = (i + 1) / steps
+    for (let k = 0; k < 12; k++) {
+      const mid = (lo + hi) / 2
+      if (pointInsideCard(quadPoint(source, control, target, mid), target, pad)) hi = mid
+      else lo = mid
+    }
+    tEnd = lo
+    break
+  }
+  if (tEnd <= tStart) {
+    return `M ${source.x},${source.y} Q ${control.x},${control.y} ${target.x},${target.y}`
+  }
+  const start = quadPoint(source, control, target, tStart)
+  const end = quadPoint(source, control, target, tEnd)
+  const invStart = 1 - tStart
+  const invEnd = 1 - tEnd
+  const subControl = {
+    x:
+      invStart * invEnd * source.x +
+      (invStart * tEnd + tStart * invEnd) * control.x +
+      tStart * tEnd * target.x,
+    y:
+      invStart * invEnd * source.y +
+      (invStart * tEnd + tStart * invEnd) * control.y +
+      tStart * tEnd * target.y,
+  }
+  return `M ${start.x},${start.y} Q ${subControl.x},${subControl.y} ${end.x},${end.y}`
+}
+
+function labelSize(labels: string[], kind: RelationGeometryKind): { w: number; h: number } {
+  if (labels.length <= 1) {
+    const length = Math.max(1, (labels[0] ?? '').length)
+    if (kind === 'selected') return { w: length * 9 + 32, h: 28 }
+    if (kind === 'related') return { w: length * 8.4 + 28, h: 24 }
+    return { w: length * 7.8 + 22, h: 20 }
+  }
+  // Grouped predicates render as wrapped chips inside one compact card.
+  const padX = 6
+  const padY = 5
+  const gap = 3
+  const chipHeight = 15
+  const maxInner = 194
+  const chipWidths = labels.map((label) => Math.max(1, label.length) * 6 + 12)
+  const totalWidth = chipWidths.reduce((sum, width) => sum + width, 0) + gap * (labels.length - 1)
+  let rows = 1
+  let rowWidth = 0
+  for (const chipWidth of chipWidths) {
+    if (rowWidth > 0 && rowWidth + gap + chipWidth > maxInner) {
+      rows += 1
+      rowWidth = chipWidth
+    } else {
+      rowWidth += (rowWidth > 0 ? gap : 0) + chipWidth
+    }
+  }
+  return {
+    w: Math.min(totalWidth, maxInner) + padX * 2,
+    h: rows * chipHeight + (rows - 1) * gap + padY * 2,
+  }
 }
 
 function addBoxToGrid(grid: Map<string, Box[]>, box: Box, cell: number): void {
@@ -729,7 +812,7 @@ export function layoutRelationGeometry(
         source,
         control,
         target,
-        path: `M ${source.x},${source.y} Q ${control.x},${control.y} ${target.x},${target.y}`,
+        path: visibleCurvePath(source, control, target),
       }
     }
     const naturalRoute = makeRoute(natural)
@@ -759,7 +842,7 @@ export function layoutRelationGeometry(
   for (const relation of ordered) {
     const route = routes.get(relation.id)
     if (!route) continue
-    const size = labelSize(relation.label, relation.kind)
+    const size = labelSize(relation.labels, relation.kind)
     const edgeLength =
       Math.hypot(route.target.x - route.source.x, route.target.y - route.source.y) || 1
     const candidates: Array<{ x: number; y: number; score: number }> = []

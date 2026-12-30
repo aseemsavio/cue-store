@@ -607,19 +607,6 @@ mark {
 .graph-canvas .react-flow__pane.dragging {
   cursor: grabbing;
 }
-.graph-canvas .react-flow__attribution {
-  margin: 0 10px 8px 0;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--elev) 70%, transparent);
-  font-size: 9px;
-  letter-spacing: 0.4px;
-  opacity: 0.55;
-}
-.graph-canvas .react-flow__attribution a {
-  color: var(--ink-3);
-}
-
 /* Entity node */
 .gnode {
   position: relative;
@@ -671,20 +658,10 @@ mark {
   height: 38px;
   font-size: 12px;
 }
-.gnode.is-neighbor .gnode-avatar {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
 .gnode.is-selected .gnode-avatar,
 .g-inspector-head .gnode-avatar {
   background: var(--accent);
   color: var(--accent-ink);
-}
-.gnode.is-neighbor.pulse-a {
-  animation: gNodeLightA 0.36s var(--ease) both;
-}
-.gnode.is-neighbor.pulse-b {
-  animation: gNodeLightB 0.36s var(--ease) both;
 }
 .gnode-copy {
   flex: 1;
@@ -745,24 +722,42 @@ mark {
   stroke: var(--accent);
   stroke-width: 1.75;
 }
-/* Lit relation: the accent stroke sweeps from source to destination in a quick flash. */
+/* Directed relation: a soft accent rail with many small particles moving forward. */
 .gedge-flow {
   fill: none;
   stroke: var(--accent);
-  stroke-width: 1.75;
+  stroke-width: 1.5;
   stroke-linecap: round;
-  stroke-dasharray: 1;
-  stroke-dashoffset: 1;
+  opacity: 0.42;
   pointer-events: none;
-  filter: drop-shadow(0 0 5px var(--accent-soft));
 }
-.gedge-flow.is-selected.pulse-a,
-.gedge-flow.is-related.pulse-a {
-  animation: gEdgeFlowA 0.42s cubic-bezier(0.22, 0.9, 0.24, 1) both;
+.gedge-flow.is-selected {
+  stroke-width: 1.8;
+  opacity: 0.7;
+  filter: drop-shadow(0 0 4px var(--accent-soft));
 }
-.gedge-flow.is-selected.pulse-b,
-.gedge-flow.is-related.pulse-b {
-  animation: gEdgeFlowB 0.42s cubic-bezier(0.22, 0.9, 0.24, 1) both;
+.gedge-flow.is-related {
+  opacity: 0.55;
+}
+.gedge-particles {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-dasharray: 0.004 0.026;
+  stroke-dashoffset: 0;
+  pointer-events: none;
+  animation: gEdgeParticles 1.35s linear infinite;
+}
+.gedge-particles.is-selected {
+  stroke-width: 2.6;
+  filter: drop-shadow(0 0 4px var(--accent-soft));
+}
+.gedge-particles.is-related {
+  opacity: 0.92;
+}
+.gedge-arrow {
+  fill: var(--accent);
 }
 .gedge-hit {
   pointer-events: stroke;
@@ -796,6 +791,34 @@ mark {
   background: color-mix(in srgb, var(--elev) 82%, var(--accent));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
   opacity: 1;
+}
+.rel-label.is-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px;
+  max-width: 206px;
+  padding: 5px 6px;
+  border-radius: 12px;
+  white-space: normal;
+  line-height: 1;
+}
+.predicate-chip {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: var(--pill);
+  background: color-mix(in srgb, var(--surface-2) 88%, transparent);
+  color: inherit;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.75px;
+  line-height: 1.35;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.rel-label.is-hot .predicate-chip {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
 }
 .graph-canvas[data-zoom="far"] .rel-label:not(.is-hot) {
   opacity: 0;
@@ -839,61 +862,36 @@ mark {
     0 0 0 3px var(--accent-soft),
     0 10px 24px -14px rgba(0, 0, 0, 0.75);
 }
+.rel-focus .predicate.is-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px;
+  max-width: 206px;
+  padding: 5px 6px;
+  border-radius: 12px;
+  white-space: normal;
+  line-height: 1;
+}
+.rel-focus .predicate.is-group .predicate-chip {
+  background: color-mix(in srgb, var(--ink-3) 12%, transparent);
+  color: inherit;
+}
+.rel-focus.is-related .predicate.is-group .predicate-chip {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.rel-focus.is-selected .predicate.is-group .predicate-chip {
+  background: color-mix(in srgb, var(--accent-ink) 14%, transparent);
+  color: var(--accent-ink);
+}
 
-@keyframes gNodeLightA {
-  0% {
-    opacity: 0.72;
-    transform: scale(0.97);
-    background: var(--elev);
-    box-shadow:
-      inset 0 0 0 1px var(--line),
-      0 10px 24px -18px rgba(0, 0, 0, 0.75);
-  }
-  100% {
-    opacity: 1;
-    transform: none;
-    background: var(--surface);
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 68%, transparent),
-      0 0 0 4px var(--accent-soft),
-      0 0 20px -4px var(--accent-soft),
-      0 8px 22px -18px rgba(0, 0, 0, 0.75);
-  }
-}
-@keyframes gNodeLightB {
-  0% {
-    opacity: 0.72;
-    transform: scale(0.97);
-    background: var(--elev);
-    box-shadow:
-      inset 0 0 0 1px var(--line),
-      0 10px 24px -18px rgba(0, 0, 0, 0.75);
-  }
-  100% {
-    opacity: 1;
-    transform: none;
-    background: var(--surface);
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 68%, transparent),
-      0 0 0 4px var(--accent-soft),
-      0 0 20px -4px var(--accent-soft),
-      0 8px 22px -18px rgba(0, 0, 0, 0.75);
-  }
-}
-@keyframes gEdgeFlowA {
+@keyframes gEdgeParticles {
   from {
-    stroke-dashoffset: 1;
-  }
-  to {
     stroke-dashoffset: 0;
   }
-}
-@keyframes gEdgeFlowB {
-  from {
-    stroke-dashoffset: 1;
-  }
   to {
-    stroke-dashoffset: 0;
+    stroke-dashoffset: -0.3;
   }
 }
 @keyframes gLabelIn {
@@ -1077,13 +1075,6 @@ mark {
 }
 .g-stats > svg {
   color: var(--accent);
-}
-.g-stats-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .g-stats-sep {
   width: 1px;
@@ -1277,6 +1268,36 @@ mark {
 .g-rel-predicate .predicate {
   display: inline-block;
   max-width: 100%;
+}
+.g-rel-bundle {
+  display: grid;
+  gap: 7px;
+  margin-top: 12px;
+}
+.g-rel-bundle-row {
+  display: grid;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.g-rel-bundle-row .predicate-chip {
+  justify-self: start;
+  max-width: 100%;
+  padding: 3px 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 9px;
+  letter-spacing: 1px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.g-rel-bundle-meta {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .g-rel-endpoints {
   display: flex;
@@ -1724,16 +1745,58 @@ mark {
 .space-btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .space-btn.danger { background: color-mix(in srgb, var(--danger) 18%, var(--surface)); color: var(--danger); }
 .space-btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 28%, var(--surface)); }
-.space-confirm {
-  display: grid; gap: 8px;
-  margin: 2px 0; padding: 9px 10px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--danger) 10%, var(--elev));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 22%, transparent);
-  color: var(--ink-2); font-size: 12px; line-height: 1.4;
-  animation: spaceReveal 0.2s var(--ease) both;
+.space-dialog {
+  width: min(390px, calc(100vw - 32px));
+  padding: 22px;
+  display: grid;
+  gap: 10px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--elev) 96%, transparent);
+  backdrop-filter: blur(24px) saturate(1.15);
+  -webkit-backdrop-filter: blur(24px) saturate(1.15);
+  box-shadow:
+    var(--shadow-3),
+    inset 0 0 0 1px var(--line),
+    inset 0 1px 0 var(--menu-highlight);
+  animation: dialogIn 0.18s var(--ease) both;
 }
-.space-confirm b { color: var(--ink); }
+.space-dialog-icon {
+  width: 40px; height: 40px;
+  display: grid; place-items: center;
+  margin-bottom: 2px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+  color: var(--danger);
+}
+.space-dialog h2 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.space-dialog p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13px; line-height: 1.55;
+}
+.space-dialog .space-error { margin: 2px 0 0; }
+.space-dialog-actions {
+  display: flex; justify-content: flex-end; gap: 8px;
+  margin-top: 8px;
+}
+.dialog-backdrop {
+  position: fixed; inset: 0; z-index: 100;
+  display: grid; place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: fadeIn 0.16s var(--ease) both;
+}
+@keyframes dialogIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
 .space-error {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   margin: 4px 4px 6px; padding: 7px 9px;

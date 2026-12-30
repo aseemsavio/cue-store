@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Check,
   ChevronDown,
@@ -44,18 +45,70 @@ export function SpaceSwitcher() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const wrapRef = useRef<HTMLDivElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const cancelDeleteRef = useRef<HTMLButtonElement>(null)
+  const deleteReturnFocusRef = useRef<HTMLElement | null>(null)
+  const deleteTarget = deleteId ? spaces.find((space) => space.id === deleteId) ?? null : null
 
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !deleteId) {
         e.stopPropagation()
         closeMenu()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open])
+  }, [open, deleteId])
+
+  useEffect(() => {
+    if (!deleteId) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        if (!busy) setDeleteId(null)
+        return
+      }
+      if (e.key !== 'Tab') return
+      const root = dialogRef.current
+      if (!root) return
+      const focusables = Array.from(
+        root.querySelectorAll<HTMLElement>('button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])'),
+      )
+      if (focusables.length === 0) {
+        e.preventDefault()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement
+      e.stopImmediatePropagation()
+      if (e.shiftKey) {
+        if (active === first || !root.contains(active)) {
+          e.preventDefault()
+          last.focus()
+        }
+      } else if (active === last || !root.contains(active)) {
+        e.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [deleteId, busy])
+
+  useEffect(() => {
+    if (!deleteId) {
+      const target = deleteReturnFocusRef.current
+      deleteReturnFocusRef.current = null
+      if (target?.isConnected) target.focus()
+      return
+    }
+    const frame = window.requestAnimationFrame(() => cancelDeleteRef.current?.focus())
+    return () => window.cancelAnimationFrame(frame)
+  }, [deleteId])
 
   const closeMenu = () => {
     setOpen(false)
@@ -137,6 +190,7 @@ export function SpaceSwitcher() {
   }
 
   return (
+    <>
     <div className="space-wrap" ref={wrapRef}>
       <button
         type="button"
@@ -209,7 +263,6 @@ export function SpaceSwitcher() {
               {spaces.map((space) => {
                 const isSelected = selected === space.id
                 const isEditing = editId === space.id
-                const isDeleting = deleteId === space.id
 
                 if (isEditing) {
                   return (
@@ -289,7 +342,7 @@ export function SpaceSwitcher() {
                       )}
                     </button>
 
-                    {!space.is_default && !isDeleting && (
+                    {!space.is_default && (
                       <div className="space-row-actions">
                         <button
                           type="button"
@@ -306,6 +359,10 @@ export function SpaceSwitcher() {
                           aria-label={`Delete ${space.name}`}
                           title="Delete space"
                           onClick={() => {
+                            deleteReturnFocusRef.current =
+                              document.activeElement instanceof HTMLElement
+                                ? document.activeElement
+                                : null
                             setDeleteId(space.id)
                             setEditId(null)
                             setError('')
@@ -313,32 +370,6 @@ export function SpaceSwitcher() {
                         >
                           <Trash2 size={13} />
                         </button>
-                      </div>
-                    )}
-
-                    {isDeleting && (
-                      <div className="space-confirm" role="group" aria-label="Confirm delete">
-                        <span>
-                          Delete <b>{space.name}</b> and everything in it?
-                        </span>
-                        <div className="space-form-actions">
-                          <button
-                            type="button"
-                            className="space-btn danger"
-                            onClick={() => void confirmDelete(space)}
-                            disabled={busy}
-                          >
-                            {busy ? <Loader2 size={12} className="spin" /> : 'Delete'}
-                          </button>
-                          <button
-                            type="button"
-                            className="space-btn"
-                            onClick={() => setDeleteId(null)}
-                            disabled={busy}
-                          >
-                            Cancel
-                          </button>
-                        </div>
                       </div>
                     )}
                   </div>
@@ -414,5 +445,64 @@ export function SpaceSwitcher() {
         </>
       )}
     </div>
+    {deleteTarget &&
+      createPortal(
+        <div
+          className="dialog-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !busy) setDeleteId(null)
+          }}
+        >
+          <div
+            ref={dialogRef}
+            className="space-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="space-delete-title"
+            aria-describedby="space-delete-description"
+          >
+            <span className="space-dialog-icon" aria-hidden="true">
+              <Trash2 size={18} />
+            </span>
+            <span className="space-eyebrow">Delete space</span>
+            <h2 id="space-delete-title">Delete {deleteTarget.name}?</h2>
+            <p id="space-delete-description">
+              This permanently removes the space and all memories, documents, and graph
+              relations inside it. This action cannot be undone.
+            </p>
+            {error && (
+              <div className="space-error" role="alert">
+                <span>{error}</span>
+              </div>
+            )}
+            <div className="space-dialog-actions">
+              <button
+                ref={cancelDeleteRef}
+                type="button"
+                className="btn ghost"
+                onClick={() => setDeleteId(null)}
+                disabled={busy}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => void confirmDelete(deleteTarget)}
+                disabled={busy}
+              >
+                {busy ? (
+                  <Loader2 size={13} className="spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 size={13} aria-hidden="true" />
+                )}
+                {busy ? 'Deleting' : 'Delete space'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
   )
 }

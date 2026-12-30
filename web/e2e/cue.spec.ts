@@ -333,7 +333,12 @@ test.describe('Cue Store web UI', () => {
     const deleteItem = page.locator('.space-item', { hasText: editedName })
     await deleteItem.hover()
     await deleteItem.getByRole('button', { name: `Delete ${editedName}` }).click()
-    await page.locator('.space-confirm').getByRole('button', { name: 'Delete', exact: true }).click()
+    const dialog = page.locator('.space-dialog')
+    await expect(dialog).toBeVisible()
+    await expect(dialog).toHaveAttribute('role', 'alertdialog')
+    await expect(dialog).toContainText(`Delete ${editedName}?`)
+    await dialog.getByRole('button', { name: 'Delete space', exact: true }).click()
+    await expect(dialog).toHaveCount(0)
     await expect(page.locator('.space-trigger-label')).toHaveText('Global')
     await page.keyboard.press('Escape')
 
