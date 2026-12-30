@@ -44,7 +44,8 @@ Storage dashboard with counts for memories, graph, entities, vectors, documents,
   fallback, validity filtering, tenant and user isolation, token budgets, and HMAC-signed
   pagination cursors.
 - **Knowledge graph**: subject-predicate-object relations with temporal validity and
-  implicit entity resolution, exposed by API, MCP, traversal, and interactive canvas.
+  implicit entity resolution, vector-indexed entity cards for semantic entity search
+  and graph entry, exposed by API, MCP, traversal, and interactive canvas.
 - **Cloud-ready**: one static Rust binary with an embedded React UI. Stateless replicas,
   Postgres + Qdrant + Dgraph, external TEI embedder, Prometheus metrics, OpenTelemetry,
   no Redis, no ORM.
@@ -160,7 +161,7 @@ Core variables:
 | `PUBLIC_ORIGIN` | `http://localhost:3000` | Canonical origin; HTTPS enables production guards, HSTS, secure cookies |
 | `APP_ENV` | `development` | `production` enables strict startup checks |
 | `DISABLE_AUTH` | `false` | Local smoke bypass only; refused in production |
-| `QDRANT_URL` / `QDRANT_COLLECTION` | `http://localhost:6333` / `memories_v1` | Qdrant endpoint and collection |
+| `QDRANT_URL` / `QDRANT_COLLECTION` / `QDRANT_ENTITIES_COLLECTION` | `http://localhost:6333` / `memories_v1` / `entities_v1` | Qdrant endpoint and collections |
 | `DGRAPH_URL` | `http://localhost:8080` | Dgraph HTTP endpoint |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `http://localhost:8081` / `BAAI/bge-small-en-v1.5` / `384` | TEI embedder |
 | `EMBEDDING_MOCK` | `false` | Deterministic local embeddings without TEI |

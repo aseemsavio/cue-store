@@ -475,7 +475,6 @@ pub async fn traverse(
             .and_then(|v| serde_json::from_value::<Vec<EntityResult>>(v).ok())
             .unwrap_or_default();
 
-        let frontier_set: HashSet<String> = frontier.iter().cloned().collect();
         let mut next_frontier: Vec<String> = Vec::new();
         let mut by_id: HashMap<String, EntityResult> = HashMap::new();
         for e in &entities {
@@ -559,13 +558,10 @@ pub async fn traverse(
                     visited.insert(other_id.clone());
                     next_frontier.push(other_id);
                 }
-                // Avoid pushing duplicates within this frontier.
-                let _ = &frontier_set;
             }
         }
-        // Bound frontier growth deterministically.
-        next_frontier.sort();
-        next_frontier.dedup();
+        // Preserve discovery/seed order (semantic seeds stay score-ranked) and
+        // bound growth deterministically; `visited` prevents duplicates.
         next_frontier.truncate(64);
         frontier = next_frontier;
     }

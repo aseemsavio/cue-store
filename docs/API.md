@@ -343,11 +343,19 @@ restricts deletion to that space. All-or-nothing; supports `Idempotency-Key`. Re
 #### Entities — `GET /v1/graph/entities`, `GET /v1/graph/entities/{id}`
 
 List parameters: `q` (matches canonical name, display name, or aliases), `type`, `space_id`,
-`limit` (default 50, 1..100), `cursor`. With `space_id`, only entities referenced by a
-relation in that space are listed. Returns
+`limit` (default 50, 1..100), `cursor`, `semantic` (`true`/`false`, default `false`). With
+`space_id`, only entities referenced by a relation in that space are listed. Returns
 `{"entities":[{"id","type","canonical_name","display_name","aliases","created_at"}],"next_cursor"}`.
-Get returns the entity plus `as_of` and active `relations` for the caller (`space_id` scopes
-the relations; `limit` default 50, 1..100); unknown or cross-tenant IDs return `404`.
+With `semantic=true`, `q` is searched via hybrid dense + sparse similarity over entity cards
+(display name, aliases, type) instead of substring matching; results are score-ordered,
+include a `score` field per entity (hybrid RRF fusion score), return `"next_cursor": null`
+(cursors are rejected), and the response includes `"degraded": false|true` (true when the
+query embedding fell back to sparse-only).
+Entity vectors are stored in the tenant-scoped `entities_v1` collection and validated against
+Postgres before returning, so stale/deleted points never surface. `semantic=true` requires
+`q`; unknown or cross-tenant IDs return `404`. Get returns the entity plus `as_of` and active
+`relations` for the caller (`space_id` scopes the relations; `limit` default 50, 1..100);
+unknown or cross-tenant IDs return `404`.
 
 #### Traverse — `POST /v1/graph/traverse`
 
@@ -359,7 +367,8 @@ the relations; `limit` default 50, 1..100); unknown or cross-tenant IDs return `
   "predicate": "WORKS_AT",
   "as_of": "2026-06-01T00:00:00Z",
   "limit": 50,
-  "space_id": "uuid-of-space"
+  "space_id": "uuid-of-space",
+  "semantic": false
 }
 ```
 
@@ -368,6 +377,16 @@ the relations; `limit` default 50, 1..100); unknown or cross-tenant IDs return `
 tenant/user and validity filtered via Dgraph; optional `space_id` limits traversal to
 relations in that space. Returns
 `{"entity":{"id","name"},"depth","direction","as_of","paths":[{"from","predicate","to","memory_id","kind","source","hops","direction","valid_from","valid_to"}]}`.
+
+With `semantic: true`, `entity` must be a name string. The name is embedded and matched
+against entity cards via hybrid dense + sparse search (top `ENTITY_SEARCH_LIMIT` seeds,
+dense threshold `ENTITY_SEARCH_MIN_SCORE`), and traversal starts from all returned entity
+seeds in score order. The response additionally includes
+`"seeds":[{"id","name","score"}]` and `"degraded": false|true` (true when query embedding
+fell back to sparse-only). `entity` is the top seed. If no entity matches, returns
+`404 not_found`; IDs combined with `semantic: true` are rejected with `400`. Entity-card
+vectors are indexed on entity creation through the outbox and backfilled for pre-existing
+entities; deleted entities are removed from Qdrant and ghost points are filtered out.
 Unknown entities return `404`; Dgraph failures return `503 indexing_unavailable`.
 
 ### Query — `POST /v1/query`
@@ -643,7 +662,7 @@ use the same same-space supersession rules.
 8. `get_document` — `{doc_id, version?, as_of?, include?, space_id?}` (requires `documents:read`).
 9. `delete_document` — `{doc_id, space_id?}` (requires `documents:delete`); returns `{"deleted":true,"id":"..."}`.
 10. `remember_relations` — `{relations:[{subject, predicate, object, valid_from?, valid_to?, supersedes?, source?, space_id?}], space_id?}` (1..100, requires `memories:write`). `subject`/`object` accept a name string or `{"id"}`; returns `{"relations":[...], "count":n}`.
-11. `query_graph` — `{entity, depth?, direction?, predicate?, as_of?, limit?, space_id?}` (requires `memories:read`); same semantics and response as `POST /v1/graph/traverse`.
+11. `query_graph` — `{entity, depth?, direction?, predicate?, as_of?, limit?, space_id?, semantic?}` (requires `memories:read`); same semantics and response as `POST /v1/graph/traverse`.
 12. `forget_relations` — `{ids:[uuid], space_id?}` (1..100, requires `memories:delete`); returns `{"deleted":[...], "count":n}`; missing/cross-user IDs reject the whole call.
 13. `remember_memories` — `{memories:[{kind?, text, valid_from?, valid_to?, supersedes?, source?, space_id?}], space_id?}` (1..100, requires `memories:write`); same semantics as `POST /v1/memories/batch`.
 14. `forget_memories` — `{ids:[uuid], space_id?}` (1..100, requires `memories:delete`); same semantics as `POST /v1/memories/batch-delete`.

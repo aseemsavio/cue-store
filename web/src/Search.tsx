@@ -122,12 +122,13 @@ async function loadGraph(q: string, spaceId?: string): Promise<GraphBundle> {
     return tokens.every((t) => hay.includes(t))
   }
 
-  const [relRes, entRes] = await Promise.allSettled([
+  const [relRes, lexRes, semRes] = await Promise.allSettled([
     api.graphRelations({ limit: 60, space_id: spaceId }),
     api.graphEntities({ limit: 6, q, space_id: spaceId }),
+    api.graphEntities({ limit: 6, q, space_id: spaceId, semantic: 'true' }),
   ])
-  if (relRes.status === 'rejected' && entRes.status === 'rejected') {
-    throw relRes.reason
+  if (lexRes.status === 'rejected' && semRes.status === 'rejected') {
+    throw lexRes.reason
   }
 
   const byId = new Map<string, GraphRelation>()
@@ -137,7 +138,25 @@ async function loadGraph(q: string, spaceId?: string): Promise<GraphBundle> {
     }
   }
 
-  const entities = entRes.status === 'fulfilled' ? entRes.value.entities.slice(0, 6) : []
+  const lexicalIds = new Set<string>()
+  if (lexRes.status === 'fulfilled') {
+    for (const e of lexRes.value.entities) lexicalIds.add(e.id)
+  }
+  const semanticIds = new Set<string>()
+  if (semRes.status === 'fulfilled') {
+    for (const e of semRes.value.entities) semanticIds.add(e.id)
+  }
+  const entities: GraphEntity[] = []
+  const seen = new Set<string>()
+  for (const result of [lexRes, semRes]) {
+    if (result.status !== 'fulfilled') continue
+    for (const entity of result.value.entities) {
+      if (seen.has(entity.id)) continue
+      seen.add(entity.id)
+      entities.push(entity)
+    }
+  }
+  entities.splice(6)
   if (entities.length > 0) {
     const details = await Promise.allSettled(
       entities
@@ -146,8 +165,9 @@ async function loadGraph(q: string, spaceId?: string): Promise<GraphBundle> {
     )
     for (const d of details) {
       if (d.status === 'fulfilled') {
+        const semanticOnly = semanticIds.has(d.value.id) && !lexicalIds.has(d.value.id)
         for (const r of d.value.relations) {
-          if (matches(r)) byId.set(r.id, r)
+          if (semanticOnly || matches(r)) byId.set(r.id, r)
         }
       }
     }

@@ -842,17 +842,36 @@ function GraphCanvas() {
     setSearching(true)
     const timer = window.setTimeout(async () => {
       try {
-        const response = await api.graphEntities({
-          q: term,
-          limit: 8,
-          space_id: spaceParam,
-        })
+        const [lexical, semantic] = await Promise.allSettled([
+          api.graphEntities({
+            q: term,
+            limit: 8,
+            space_id: spaceParam,
+          }),
+          api.graphEntities({
+            q: term,
+            limit: 8,
+            space_id: spaceParam,
+            semantic: 'true',
+          }),
+        ])
         if (!aliveRef.current || searchSeqRef.current !== seq) return
-        setSearchResults(response.entities)
-        setSearchOpen(true)
-      } catch {
-        if (!aliveRef.current || searchSeqRef.current !== seq) return
-        setSearchResults([])
+        if (lexical.status === 'rejected' && semantic.status === 'rejected') {
+          setSearchResults([])
+          setSearchOpen(true)
+          return
+        }
+        const merged: GraphEntity[] = []
+        const seen = new Set<string>()
+        for (const result of [lexical, semantic]) {
+          if (result.status !== 'fulfilled') continue
+          for (const entity of result.value.entities) {
+            if (seen.has(entity.id)) continue
+            seen.add(entity.id)
+            merged.push(entity)
+          }
+        }
+        setSearchResults(merged.slice(0, 8))
         setSearchOpen(true)
       } finally {
         if (aliveRef.current && searchSeqRef.current === seq) setSearching(false)

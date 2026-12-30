@@ -1442,7 +1442,10 @@ pub async fn list_entities_handler(
 ) -> Result<Json<Value>, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_MEMORIES_READ)?;
-    let params = parse_query_params(&uri, &["q", "type", "space_id", "limit", "cursor"])?;
+    let params = parse_query_params(
+        &uri,
+        &["q", "type", "space_id", "limit", "cursor", "semantic"],
+    )?;
     let q = params
         .get("q")
         .map(|s| s.trim().to_string())
@@ -1452,6 +1455,14 @@ pub async fn list_entities_handler(
             return Err(ApiError::validation("q is too long"));
         }
     }
+    let semantic = match params.get("semantic").map(|s| s.trim()) {
+        None | Some("") => false,
+        Some(v) => match v.to_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(ApiError::validation("semantic must be true or false")),
+        },
+    };
     let entity_type = params
         .get("type")
         .map(|s| s.trim().to_string())
@@ -1471,6 +1482,42 @@ pub async fn list_entities_handler(
     };
     let requested_space = optional_space_param(&params)?;
     let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    if semantic {
+        if params.contains_key("cursor") {
+            return Err(ApiError::validation(
+                "cursor is not supported for semantic search",
+            ));
+        }
+        let query = match &q {
+            Some(q) => q,
+            None => return Err(ApiError::validation("q is required for semantic search")),
+        };
+        let (hits, degraded) = relations::semantic_entities(
+            &state,
+            &actor.tenant_id,
+            &actor.user_id.to_string(),
+            query,
+            entity_type.as_deref(),
+            space_id,
+            limit,
+        )
+        .await?;
+        let items: Vec<Value> = hits
+            .into_iter()
+            .map(|h| {
+                let mut v = relations::entity_json(&h.entity);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("score".into(), json!(h.score));
+                }
+                v
+            })
+            .collect();
+        return Ok(Json(json!({
+            "entities": items,
+            "next_cursor": Value::Null,
+            "degraded": degraded,
+        })));
+    }
     let cursor_binding = serde_json::to_string(&json!({
         "q": q,
         "type": entity_type,
@@ -1799,13 +1846,21 @@ pub async fn delete_document_handler(
 // ---------------- Background init for external stores ----------------
 
 async fn ensure_external_once(state: &AppState) -> (bool, bool) {
-    let q = match vectors::ensure_collection(state).await {
+    let memories = match vectors::ensure_collection(state).await {
         Ok(()) => true,
         Err(e) => {
-            tracing::warn!(error = %e, "qdrant collection init failed; will retry");
+            tracing::warn!(error = %e, "qdrant memories collection init failed; will retry");
             false
         }
     };
+    let entities = match vectors::ensure_entities_collection(state).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "qdrant entities collection init failed; will retry");
+            false
+        }
+    };
+    let q = memories && entities;
     let d = match graph::ensure_schema(state).await {
         Ok(()) => true,
         Err(e) => {

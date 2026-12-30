@@ -213,7 +213,7 @@ st, _, body = request("POST", B, "/mcp", {
     "jsonrpc": "2.0", "id": 1, "method": "tools/list",
 }, {"Authorization": "Bearer " + tokens["access_token"]})
 names = [t["name"] for t in jbody(body).get("result", {}).get("tools", [])]
-check(st == 200 and names[:2] == ["remember", "query"] and len(names) == 16, "bridge token from A works on MCP at B")
+check(st == 200 and names[:2] == ["remember", "query"] and len(names) == 20, "bridge token from A works on MCP at B")
 
 # Refresh rotation across replicas; reuse detection shared.
 st, _, body = request("POST", B, "/oauth/token", urllib.parse.urlencode({

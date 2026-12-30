@@ -417,6 +417,77 @@ check(st == 200 and not any(p["memory_id"] == rel_id for p in tr_in.get("paths",
 st, _, body = request("POST", "/v1/graph/traverse", {"entity": "no such entity graph", "depth": 1})
 check(st == 404 and jbody(body).get("error") == "not_found", "traverse unknown entity 404")
 
+# --- Semantic entity search (vectors indexed via outbox) ---
+sem_q = urllib.parse.quote(alice)
+sem_found = None
+deadline = time.time() + 10
+while time.time() < deadline:
+    st, _, body = request("GET", f"/v1/graph/entities?semantic=true&q={sem_q}&limit=10")
+    if st == 200:
+        sem_found = jbody(body)
+        if any(e.get("id") == alice_id for e in sem_found.get("entities", [])):
+            break
+    time.sleep(0.3)
+check(
+    sem_found is not None
+    and any(e.get("id") == alice_id and "score" in e for e in sem_found.get("entities", []))
+    and sem_found.get("next_cursor") is None,
+    "semantic entity search finds created entity with score",
+)
+st, _, body = request(
+    "POST",
+    "/v1/graph/traverse",
+    {"entity": alice, "depth": 1, "direction": "out", "limit": 10, "semantic": True},
+)
+sem_tr = jbody(body)
+check(
+    st == 200
+    and any(s.get("id") == alice_id for s in sem_tr.get("seeds", []))
+    and any(p.get("memory_id") == rel_id for p in sem_tr.get("paths", []))
+    and sem_tr.get("degraded") is False,
+    "semantic graph traverse resolves seeds and returns relations",
+)
+st, _, body = request(
+    "POST",
+    "/v1/graph/traverse",
+    {"entity": f"zzzz {uuid.uuid4().hex}", "depth": 1, "semantic": True},
+)
+check(st == 404 and jbody(body).get("error") == "not_found", "semantic traverse unknown entity 404")
+st, _, body = request(
+    "POST",
+    "/v1/graph/traverse",
+    {"entity": {"id": alice_id}, "depth": 1, "semantic": True},
+)
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic traverse rejects id ref")
+st, _, body = request("GET", "/v1/graph/entities?semantic=true&limit=10")
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic entity search requires q")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/entities?semantic=true&q={sem_q}&cursor=bad.cursor",
+)
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic entity search rejects cursor")
+st, _, body = request("GET", f"/v1/graph/entities?semantic=maybe&q={sem_q}")
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic entity search rejects bad flag")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/entities?semantic=true&q={sem_q}&space_id={default_space_id}",
+)
+check(
+    st == 200 and any(e.get("id") == alice_id for e in jbody(body).get("entities", [])),
+    "semantic entity search includes entity in its space",
+)
+st, _, body = request("POST", "/v1/spaces", {"name": f"Sem Space {uuid.uuid4().hex[:8]}"})
+sem_space = jbody(body).get("space", {}).get("id")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/entities?semantic=true&q={sem_q}&space_id={sem_space}",
+)
+check(
+    st == 200 and all(e.get("id") != alice_id for e in jbody(body).get("entities", [])),
+    "semantic entity search excludes entity from other space",
+)
+request("DELETE", f"/v1/spaces/{sem_space}")
+
 batch_marker = uuid.uuid4().hex
 batch_body = {
     "relations": [
@@ -772,6 +843,20 @@ mcp_alice_id = mr["relations"][0]["subject"]["id"]
 st, res = call("query_graph", {"entity": mcp_alice, "depth": 1, "limit": 10})
 qg = res.get("structuredContent", {})
 check(st == 200 and any(p["memory_id"] in mcp_rel_ids for p in qg.get("paths", [])), "MCP query_graph")
+qgs = None
+deadline = time.time() + 10
+while time.time() < deadline:
+    st, res = call("query_graph", {"entity": mcp_alice, "depth": 1, "limit": 10, "semantic": True})
+    qgs = res.get("structuredContent", {})
+    if any(s.get("id") == mcp_alice_id for s in qgs.get("seeds", [])):
+        break
+    time.sleep(0.3)
+check(
+    st == 200
+    and any(s.get("id") == mcp_alice_id for s in qgs.get("seeds", []))
+    and any(p["memory_id"] in mcp_rel_ids for p in qgs.get("paths", [])),
+    "MCP query_graph semantic",
+)
 st, res = call("remember_relations", {"relations": [{"subject": mcp_alice, "predicate": "", "object": "x"}]})
 check(res.get("isError") is True, "MCP remember_relations validation error")
 st, res = call("forget_relations", {"ids": mcp_rel_ids})

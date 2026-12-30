@@ -141,6 +141,7 @@ pub struct TraverseRequest {
     pub as_of: Option<String>,
     pub limit: Option<usize>,
     pub space_id: Option<Uuid>,
+    pub semantic: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

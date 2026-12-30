@@ -287,7 +287,7 @@ pub fn tool_list() -> Value {
         ),
         (
             "query_graph",
-            "Query relations around an entity via 1-2 hop traversal with direction, predicate and as-of filters",
+            "Query relations around an entity via 1-2 hop traversal with direction, predicate and as-of filters; semantic=true resolves the entity name via hybrid semantic entity search",
             json!({
                 "type": "object",
                 "properties": {
@@ -297,7 +297,8 @@ pub fn tool_list() -> Value {
                     "predicate": {"type": "string"},
                     "as_of": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                    "space_id": {"type": "string"}
+                    "space_id": {"type": "string"},
+                    "semantic": {"type": "boolean"}
                 },
                 "required": ["entity"],
                 "additionalProperties": false
@@ -599,6 +600,8 @@ struct QueryGraphArgs {
     limit: Option<usize>,
     #[serde(default)]
     space_id: Option<String>,
+    #[serde(default)]
+    semantic: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -842,6 +845,7 @@ async fn call_tool(
                 as_of: a.as_of,
                 limit: a.limit,
                 space_id: optional_uuid_arg(a.space_id.as_deref(), "space_id")?,
+                semantic: a.semantic,
             };
             let out = relations::traverse_relations(state, actor, &req).await?;
             Ok(tool_ok(out))

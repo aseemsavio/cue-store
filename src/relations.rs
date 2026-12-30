@@ -777,13 +777,71 @@ pub async fn traverse_relations(
         Some(p) => Some(entity::canonical_predicate_read(&state.pool, p).await?),
         None => None,
     };
-    let resolved = resolve_entity_ref(state, &actor.tenant_id, &req.entity, false).await?;
+    let semantic = req.semantic.unwrap_or(false);
+    let resolved_lexical = if semantic {
+        None
+    } else {
+        Some(resolve_entity_ref(state, &actor.tenant_id, &req.entity, false).await?)
+    };
     let space_id = spaces::resolve_read_space(state, actor, req.space_id).await?;
+    let (entity_out, seeds_out, degraded, starts): (Value, Vec<Value>, bool, Vec<Uuid>) =
+        if semantic {
+            let name = match &req.entity {
+                EntityRef::ByName(name) => {
+                    if Uuid::parse_str(name.trim()).is_ok() {
+                        return Err(ApiError::validation(
+                            "semantic entity search requires an entity name",
+                        ));
+                    }
+                    name
+                }
+                EntityRef::ById(_) => {
+                    return Err(ApiError::validation(
+                        "semantic entity search requires an entity name",
+                    ))
+                }
+            };
+            let (hits, degraded) = semantic_entities(
+                state,
+                &actor.tenant_id,
+                &actor.user_id.to_string(),
+                name,
+                None,
+                space_id,
+                state.config.entity_search_limit,
+            )
+            .await?;
+            let Some(first) = hits.first() else {
+                return Err(ApiError::not_found("entity not found"));
+            };
+            let entity = json!({"id": first.entity.id, "name": first.entity.display_name});
+            let seeds: Vec<Value> = hits
+                .iter()
+                .map(|h| {
+                    json!({
+                        "id": h.entity.id,
+                        "name": h.entity.display_name,
+                        "score": h.score
+                    })
+                })
+                .collect();
+            let starts: Vec<Uuid> = hits.iter().map(|h| h.entity.id).collect();
+            (entity, seeds, degraded, starts)
+        } else {
+            let resolved = resolved_lexical
+                .ok_or_else(|| ApiError::Internal("missing lexical entity resolution".into()))?;
+            (
+                json!({"id": resolved.id, "name": resolved.display_name}),
+                Vec::new(),
+                false,
+                vec![resolved.id],
+            )
+        };
     let paths = graph::traverse(
         state,
         &actor.tenant_id,
         &actor.user_id.to_string(),
-        &[resolved.id],
+        &starts,
         as_of,
         depth,
         limit,
@@ -796,13 +854,144 @@ pub async fn traverse_relations(
         .into_iter()
         .filter_map(|p| serde_json::to_value(p).ok())
         .collect();
-    Ok(json!({
-        "entity": {"id": resolved.id, "name": resolved.display_name},
+    let mut out = json!({
+        "entity": entity_out,
         "depth": depth,
         "direction": direction,
         "as_of": rfc3339(as_of),
         "paths": paths_json,
-    }))
+    });
+    if semantic {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("seeds".into(), json!(seeds_out));
+            obj.insert("degraded".into(), json!(degraded));
+        }
+    }
+    Ok(out)
+}
+
+pub struct SemanticEntityHit {
+    pub entity: EntityRow,
+    pub score: f32,
+}
+
+/// Resolve entity names via hybrid dense + sparse search over entity cards,
+/// then validate hits against Postgres (tenant, type, optional space scope)
+/// so stale or deleted Qdrant points never leak into results.
+pub async fn semantic_entities(
+    state: &AppState,
+    tenant_id: &str,
+    user_id: &str,
+    query: &str,
+    entity_type: Option<&str>,
+    space_id: Option<Uuid>,
+    limit: usize,
+) -> Result<(Vec<SemanticEntityHit>, bool), ApiError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(ApiError::validation("q is required for semantic search"));
+    }
+    if q.chars().count() > 256 {
+        return Err(ApiError::validation("q is too long"));
+    }
+    if limit == 0 {
+        return Err(ApiError::validation("limit must be greater than 0"));
+    }
+    let cfg = &state.config;
+    let mut degraded = false;
+    let dense = match state.embedder.embed_query(q).await {
+        Ok(v) if v.len() == cfg.embedding_dim => {
+            state.metrics.inc(
+                "embedder_requests_total",
+                &[("store", "entity_query"), ("status", "ok")],
+            );
+            Some(v)
+        }
+        Ok(_) => {
+            degraded = true;
+            state.metrics.inc(
+                "embedder_requests_total",
+                &[("store", "entity_query"), ("status", "error")],
+            );
+            state
+                .metrics
+                .inc("indexing_failures_total", &[("store", "embedder")]);
+            None
+        }
+        Err(e) => {
+            degraded = true;
+            tracing::warn!(error = %e, "entity query embedding failed; continuing degraded");
+            state.metrics.inc(
+                "embedder_requests_total",
+                &[("store", "entity_query"), ("status", "error")],
+            );
+            state
+                .metrics
+                .inc("indexing_failures_total", &[("store", "embedder")]);
+            None
+        }
+    };
+    let sparse = sparse_bm25(q);
+    let type_filter = entity_type.map(str::trim).filter(|s| !s.is_empty());
+    let filter = vectors::entity_filter(tenant_id, type_filter);
+    let fetch_limit = limit.saturating_mul(4).clamp(limit.max(1), 100);
+    let mut hits = match vectors::hybrid_search_entities(
+        state,
+        &filter,
+        dense.as_deref(),
+        &sparse,
+        fetch_limit,
+        cfg.entity_search_min_score,
+    )
+    .await
+    {
+        Ok(hits) => hits,
+        Err(e) => {
+            state
+                .metrics
+                .inc("indexing_failures_total", &[("store", "qdrant")]);
+            tracing::warn!(error = %e, "entity vector search failed");
+            return Err(e);
+        }
+    };
+    if hits.is_empty() {
+        return Ok((Vec::new(), degraded));
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    let ids: Vec<Uuid> = hits.iter().map(|h| h.id).collect();
+    let rows: Vec<EntityRow> = sqlx::query_as(
+        r#"SELECT id, type, canonical_name, display_name, aliases, created_at
+           FROM entities
+           WHERE tenant_id = $1 AND id = ANY($2)
+             AND ($3 = '' OR type = $3)
+             AND ($4::uuid IS NULL OR EXISTS (
+               SELECT 1 FROM memories m
+               WHERE m.tenant_id = entities.tenant_id AND m.user_id = $5
+                 AND m.space_id = $4 AND m.predicate IS NOT NULL
+                 AND (m.subject_id = entities.id OR m.object_id = entities.id)
+             ))"#,
+    )
+    .bind(tenant_id)
+    .bind(&ids)
+    .bind(type_filter.unwrap_or(""))
+    .bind(space_id)
+    .bind(user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut by_id: HashMap<Uuid, EntityRow> = rows.into_iter().map(|r| (r.id, r)).collect();
+    let mut out = Vec::with_capacity(limit.min(hits.len()));
+    for hit in hits {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(entity) = by_id.remove(&hit.id) {
+            out.push(SemanticEntityHit {
+                entity,
+                score: hit.score,
+            });
+        }
+    }
+    Ok((out, degraded))
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

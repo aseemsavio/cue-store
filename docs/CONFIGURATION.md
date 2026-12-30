@@ -66,7 +66,8 @@ prefix and the `/auth`-scoped refresh/auth cookies get the `__Secure-` prefix.
 |---|---|---|
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant HTTP endpoint |
 | `QDRANT_API_KEY` | none | Optional `api-key` header |
-| `QDRANT_COLLECTION` | `memories_v1` | Collection created on startup (dense 384 Cosine + sparse `bm25` + payload indexes) |
+| `QDRANT_COLLECTION` | `memories_v1` | Memories/chunks collection created on startup (dense 384 Cosine + sparse `bm25` + payload indexes) |
+| `QDRANT_ENTITIES_COLLECTION` | `entities_v1` | Entity-card collection created on startup (dense 384 Cosine + sparse `bm25` + `tenant_id`/`entity_type`/`kind` indexes) |
 | `DGRAPH_URL` | `http://localhost:8080` | Dgraph HTTP endpoint (Alpha `/alter`, `/mutate?commitNow=true`, `/query`) |
 | `DGRAPH_AUTH_TOKEN` | none | Optional `X-Dgraph-AuthToken` header |
 | `PG_MAX_CONNECTIONS` | `10` | Maximum Postgres pool connections per replica |
@@ -101,6 +102,8 @@ and report `"degraded": true`.
 | `MAX_QUERY_LIMIT` | `100` | Max query `limit` (query default limit is `20`) |
 | `RRF_K` | `60` | Reciprocal rank fusion constant |
 | `QUERY_MIN_SCORE` | `0.55` | Minimum dense cosine score for Qdrant neighbors to enter hybrid fusion; lexical/sparse matches are unaffected |
+| `ENTITY_SEARCH_LIMIT` | `5` | Maximum semantic entity seeds used by `POST /v1/graph/traverse` with `semantic: true` (1..20) |
+| `ENTITY_SEARCH_MIN_SCORE` | `0.45` | Minimum dense cosine score for entity-name neighbors to enter hybrid fusion (0..1) |
 | `DEFAULT_TOKEN_BUDGET` | `800` | Default query token budget estimate (`ceil(chars/4)`, min 1) |
 
 List limits: memories and documents default `50`, maximum `100`. Cursors are HMAC-signed

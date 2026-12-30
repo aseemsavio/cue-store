@@ -56,6 +56,7 @@ pub struct Config {
     pub qdrant_url: String,
     pub qdrant_api_key: Option<String>,
     pub qdrant_collection: String,
+    pub qdrant_entities_collection: String,
     pub dgraph_url: String,
     pub dgraph_auth_token: Option<String>,
 
@@ -74,6 +75,8 @@ pub struct Config {
     pub max_query_limit: usize,
     pub rrf_k: f64,
     pub query_min_score: f32,
+    pub entity_search_limit: usize,
+    pub entity_search_min_score: f32,
     pub default_token_budget: usize,
     pub embed_batch: usize,
 
@@ -143,6 +146,18 @@ impl Config {
         let max_query_limit = parse_num::<usize>("MAX_QUERY_LIMIT", 100)?;
         let rrf_k = parse_num::<f64>("RRF_K", 60.0)?;
         let query_min_score = parse_num::<f32>("QUERY_MIN_SCORE", 0.55)?;
+        let entity_search_limit = parse_num::<usize>("ENTITY_SEARCH_LIMIT", 5)?;
+        let entity_search_min_score = parse_num::<f32>("ENTITY_SEARCH_MIN_SCORE", 0.45)?;
+        let qdrant_collection = env_or("QDRANT_COLLECTION", "memories_v1");
+        let qdrant_entities_collection = env_or("QDRANT_ENTITIES_COLLECTION", "entities_v1");
+        if qdrant_collection.trim().is_empty() || qdrant_entities_collection.trim().is_empty() {
+            return Err(
+                "QDRANT_COLLECTION and QDRANT_ENTITIES_COLLECTION must not be empty".into(),
+            );
+        }
+        if qdrant_collection == qdrant_entities_collection {
+            return Err("QDRANT_ENTITIES_COLLECTION must differ from QDRANT_COLLECTION".into());
+        }
         let default_token_budget = parse_num::<usize>("DEFAULT_TOKEN_BUDGET", 800)?;
         let embed_batch = parse_num::<usize>("EMBED_BATCH", 64)?;
 
@@ -175,6 +190,12 @@ impl Config {
         }
         if !query_min_score.is_finite() || !(0.0..=1.0).contains(&query_min_score) {
             return Err("QUERY_MIN_SCORE must be between 0 and 1".into());
+        }
+        if entity_search_limit == 0 || entity_search_limit > 20 {
+            return Err("ENTITY_SEARCH_LIMIT must be between 1 and 20".into());
+        }
+        if !entity_search_min_score.is_finite() || !(0.0..=1.0).contains(&entity_search_min_score) {
+            return Err("ENTITY_SEARCH_MIN_SCORE must be between 0 and 1".into());
         }
 
         let admin_roles_raw = env_or("OIDC_ADMIN_ROLES", "admin");
@@ -240,7 +261,8 @@ impl Config {
                 .trim_end_matches('/')
                 .to_string(),
             qdrant_api_key: env_nonempty("QDRANT_API_KEY"),
-            qdrant_collection: env_or("QDRANT_COLLECTION", "memories_v1"),
+            qdrant_collection,
+            qdrant_entities_collection,
             dgraph_url: env_or("DGRAPH_URL", "http://localhost:8080")
                 .trim_end_matches('/')
                 .to_string(),
@@ -259,6 +281,8 @@ impl Config {
             max_query_limit,
             rrf_k,
             query_min_score,
+            entity_search_limit,
+            entity_search_min_score,
             default_token_budget,
             embed_batch,
             log_format: env_or("LOG_FORMAT", "json").to_lowercase(),
@@ -408,6 +432,7 @@ mod tests {
             qdrant_url: "http://qdrant:6333".into(),
             qdrant_api_key: None,
             qdrant_collection: "memories_v1".into(),
+            qdrant_entities_collection: "entities_v1".into(),
             dgraph_url: "http://dgraph:8080".into(),
             dgraph_auth_token: None,
             embedding_base_url: "http://embedder:80".into(),
@@ -422,6 +447,8 @@ mod tests {
             max_query_limit: 100,
             rrf_k: 60.0,
             query_min_score: 0.55,
+            entity_search_limit: 5,
+            entity_search_min_score: 0.45,
             default_token_budget: 800,
             embed_batch: 64,
             log_format: "json".into(),

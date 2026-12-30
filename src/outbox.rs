@@ -1,5 +1,6 @@
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -112,6 +113,107 @@ async fn execute_job(state: &AppState, job: &OutboxRow) -> Result<(), String> {
                     .await
                     .map_err(|e| e.description())?;
             }
+            Ok(())
+        }
+        ("qdrant", "entities.upsert") => {
+            let ids = parse_ids(&job.payload, "entity_ids")?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            #[derive(sqlx::FromRow)]
+            struct EntityRow {
+                id: Uuid,
+                entity_type: String,
+                canonical_name: String,
+                display_name: String,
+                aliases: Vec<String>,
+            }
+            let rows: Vec<EntityRow> = sqlx::query_as(
+                r#"SELECT id, type AS entity_type, canonical_name, display_name, aliases
+                   FROM entities
+                   WHERE id = ANY($1) AND tenant_id = $2
+                   ORDER BY id"#,
+            )
+            .bind(&ids)
+            .bind(&job.tenant_id)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| format!("outbox load entities: {e}"))?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let texts: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    crate::entity::derive_entity_text(&r.display_name, &r.aliases, &r.entity_type)
+                })
+                .collect();
+            let dense_vecs = state
+                .embedder
+                .embed_batched(&texts)
+                .await
+                .map_err(|e| format!("outbox embed entities: {e}"))?;
+            if dense_vecs.len() != rows.len()
+                || dense_vecs
+                    .iter()
+                    .any(|v| v.len() != state.config.embedding_dim)
+            {
+                return Err("outbox embed entities: shape mismatch".into());
+            }
+            let points: Vec<PointInput> = rows
+                .iter()
+                .zip(texts.iter())
+                .zip(dense_vecs)
+                .map(|((row, text), dense)| PointInput {
+                    id: row.id,
+                    dense,
+                    sparse: sparse_bm25(text),
+                    payload: crate::entity::entity_payload(
+                        &job.tenant_id,
+                        row.id,
+                        &row.entity_type,
+                        &row.canonical_name,
+                        &row.display_name,
+                    ),
+                })
+                .collect();
+            vectors::upsert_entity_points(state, &points)
+                .await
+                .map_err(|e| e.description())?;
+            // Guard against re-creating a point for an entity deleted while the
+            // job was running: drop any upserted point whose row no longer exists.
+            let existing: Vec<(Uuid,)> =
+                sqlx::query_as("SELECT id FROM entities WHERE id = ANY($1) AND tenant_id=$2")
+                    .bind(&ids)
+                    .bind(&job.tenant_id)
+                    .fetch_all(&state.pool)
+                    .await
+                    .map_err(|e| format!("outbox verify entities: {e}"))?;
+            let existing: HashSet<Uuid> = existing.into_iter().map(|(id,)| id).collect();
+            let missing: Vec<Uuid> = rows
+                .iter()
+                .map(|r| r.id)
+                .filter(|id| !existing.contains(id))
+                .collect();
+            if !missing.is_empty() {
+                if let Err(e) = vectors::delete_entity_points(state, &missing).await {
+                    tracing::warn!(error = %e, "failed to clean up deleted entity vectors");
+                    crate::cleanup::enqueue_qdrant_entity_points(
+                        &state.pool,
+                        &job.tenant_id,
+                        &missing,
+                    )
+                    .await;
+                }
+            }
+            sqlx::query(
+                "UPDATE entities SET vector_indexed_at=now() WHERE id = ANY($1) AND tenant_id=$2",
+            )
+            .bind(&ids)
+            .bind(&job.tenant_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| format!("outbox mark entities indexed: {e}"))?;
             Ok(())
         }
         (store, op) => Err(format!("unknown outbox job: {store}/{op}")),
