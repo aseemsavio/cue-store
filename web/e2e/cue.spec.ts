@@ -233,4 +233,112 @@ test.describe('Cue Store web UI', () => {
       await expect(page.getByRole('link', { name: 'Sign in with SSO' })).toBeVisible()
     })
   })
+
+  test('spaces selector creates, scopes, edits and deletes spaces', async ({ page }) => {
+    const stamp = Date.now()
+    const spaceName = `E2E Space ${stamp}`
+    const editedName = `E2E Space ${stamp} Edited`
+    const defaultMarker = `e2edefault${stamp}`
+    const spaceMarker = `e2espace${stamp}`
+
+    await page.goto('/')
+    const trigger = page.getByRole('button', { name: 'Switch space' })
+    await expect(trigger).toBeVisible()
+    await expect(page.locator('.space-trigger-label')).toHaveText('Global')
+
+    await trigger.click()
+    await expect(page.locator('.space-menu')).toBeVisible()
+    const globalRow = page.locator('.space-row', { hasText: 'Global' })
+    await expect(globalRow).toHaveAttribute('aria-checked', 'true')
+    const defaultItem = page.locator('.space-item', { hasText: 'Default' })
+    await expect(defaultItem).toBeVisible()
+    await expect(defaultItem.getByRole('button', { name: /Edit|Delete/ })).toHaveCount(0)
+
+    await page.getByRole('button', { name: 'New space' }).click()
+    await page.getByLabel('New space name').fill(spaceName)
+    await page.getByLabel('New space description').fill('Created from the E2E space selector')
+    await page.getByRole('button', { name: 'Create', exact: true }).click()
+    await expect(page.locator('.space-menu')).toHaveCount(0)
+    await expect(page.locator('.space-trigger-label')).toHaveText(spaceName)
+
+    const mutationHeaders = {
+      'Content-Type': 'application/json',
+      Origin: new URL(page.url()).origin,
+    }
+    const spacesRes = await page.request.get('/v1/spaces')
+    const spacesBody = (await spacesRes.json()) as { spaces: Array<{ id: string; name: string }> }
+    const createdSpace = spacesBody.spaces.find((s) => s.name === spaceName)
+    expect(createdSpace).toBeTruthy()
+    const spaceId = createdSpace!.id
+
+    const defaultMemRes = await page.request.post('/v1/memories', {
+      data: { kind: 'note', text: `default scope marker ${defaultMarker}`, source: 'e2e-space' },
+      headers: mutationHeaders,
+    })
+    expect(defaultMemRes.status()).toBe(201)
+    const defaultMemId = ((await defaultMemRes.json()) as { id: string }).id
+    const spaceMemRes = await page.request.post('/v1/memories', {
+      data: {
+        kind: 'note',
+        text: `space scope marker ${spaceMarker}`,
+        source: 'e2e-space',
+        space_id: spaceId,
+      },
+      headers: mutationHeaders,
+    })
+    expect(spaceMemRes.status()).toBe(201)
+    const spaceMemId = ((await spaceMemRes.json()) as { id: string }).id
+
+    await page.goto('/')
+    const searchbox = page.getByRole('searchbox', { name: /search/i })
+    await expect(searchbox).toHaveAttribute('placeholder', `Search in ${spaceName}`)
+    await searchbox.fill(spaceMarker)
+    await searchbox.press('Enter')
+    await expect(page.locator('.result-card.memory-card', { hasText: spaceMarker })).toBeVisible()
+
+    await page.goto('/')
+    await page.getByRole('searchbox', { name: /search/i }).fill(defaultMarker)
+    await page.getByRole('searchbox', { name: /search/i }).press('Enter')
+    await expect(page.locator('.result-card.memory-card', { hasText: defaultMarker })).toHaveCount(0)
+
+    await page.goto('/storage')
+    await expect(page.locator('[data-metric="memories"] .metric-value')).toHaveText('1')
+
+    await page.goto('/')
+    await trigger.click()
+    await page.locator('.space-row', { hasText: 'Global' }).click()
+    await expect(page.locator('.space-trigger-label')).toHaveText('Global')
+    await expect(page.getByRole('searchbox', { name: /search/i })).toHaveAttribute('placeholder', 'Search all spaces')
+
+    await page.getByRole('searchbox', { name: /search/i }).fill(defaultMarker)
+    await page.getByRole('searchbox', { name: /search/i }).press('Enter')
+    await expect(page.locator('.result-card.memory-card', { hasText: defaultMarker })).toBeVisible()
+
+    await page.goto('/')
+    await trigger.click()
+    await page.locator('.space-item', { hasText: spaceName }).locator('.space-row').click()
+    await expect(page.locator('.space-trigger-label')).toHaveText(spaceName)
+
+    await trigger.click()
+    const editItem = page.locator('.space-item', { hasText: spaceName })
+    await editItem.hover()
+    await editItem.getByRole('button', { name: `Edit ${spaceName}` }).click()
+    await page.getByLabel('Space name').fill(editedName)
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(page.locator('.space-row', { hasText: editedName })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.space-trigger-label')).toHaveText(editedName)
+
+    await trigger.click()
+    const deleteItem = page.locator('.space-item', { hasText: editedName })
+    await deleteItem.hover()
+    await deleteItem.getByRole('button', { name: `Delete ${editedName}` }).click()
+    await page.locator('.space-confirm').getByRole('button', { name: 'Delete', exact: true }).click()
+    await expect(page.locator('.space-trigger-label')).toHaveText('Global')
+    await page.keyboard.press('Escape')
+
+    const goneRes = await page.request.get(`/v1/memories/${spaceMemId}`)
+    expect(goneRes.status()).toBe(404)
+    await page.request.delete(`/v1/memories/${defaultMemId}`, { headers: mutationHeaders })
+  })
 })

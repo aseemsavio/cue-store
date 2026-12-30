@@ -13,17 +13,19 @@ use crate::idempotency::{self, IdempotencyMeta};
 use crate::ids::{new_id, rfc3339};
 use crate::models::{parse_time_field, CreateMemoryRequest, MEMORY_KINDS};
 use crate::outbox;
+use crate::spaces;
 use crate::vectors::{self, PointInput, FAR_FUTURE_TS};
 
 pub const MAX_MEMORY_BATCH: usize = 100;
 
-pub const MEMORY_COLS: &str = "id, tenant_id, user_id, kind, text, subject_id, predicate, object_id, subject_label, object_label, valid_from, valid_to, created_at, supersedes_id, superseded_by, source";
+pub const MEMORY_COLS: &str = "id, tenant_id, user_id, space_id, kind, text, subject_id, predicate, object_id, subject_label, object_label, valid_from, valid_to, created_at, supersedes_id, superseded_by, source";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MemoryRow {
     pub id: Uuid,
     pub tenant_id: String,
     pub user_id: String,
+    pub space_id: Uuid,
     pub kind: String,
     pub text: String,
     pub subject_id: Option<Uuid>,
@@ -60,6 +62,7 @@ pub fn memory_projection(
     };
     let mut obj = serde_json::Map::new();
     obj.insert("id".into(), json!(row.id));
+    obj.insert("space_id".into(), json!(row.space_id));
     obj.insert("valid_from".into(), json!(rfc3339(row.valid_from)));
     obj.insert(
         "valid_to".into(),
@@ -165,6 +168,7 @@ pub fn valid_memory_payload(row: &MemoryRow) -> Value {
     let mut p = serde_json::Map::new();
     p.insert("tenant_id".into(), json!(row.tenant_id));
     p.insert("user_id".into(), json!(row.user_id));
+    p.insert("space_id".into(), json!(row.space_id.to_string()));
     p.insert("kind".into(), json!("memory"));
     p.insert("memory_kind".into(), json!(row.kind));
     p.insert("memory_id".into(), json!(row.id));
@@ -280,6 +284,7 @@ pub async fn create_memory(
         }
         None => return Err(ApiError::validation("text is required")),
     };
+    let space_id = spaces::resolve_write_space(state, actor, req.space_id).await?;
 
     // Embedding failure aborts writes with 503 before durable memory state.
     let mut dense_vecs = state
@@ -316,6 +321,11 @@ pub async fn create_memory(
         if old.superseded_by.is_some() {
             return Err(ApiError::Superseded("memory is already superseded".into()));
         }
+        if old.space_id != space_id {
+            return Err(ApiError::Conflict(
+                "cannot supersede a memory in another space".into(),
+            ));
+        }
         if valid_from <= old.valid_from {
             return Err(ApiError::validation(
                 "valid_from must be after the superseded memory's valid_from",
@@ -341,13 +351,14 @@ pub async fn create_memory(
         let mut tx = state.pool.begin().await?;
         if let Some(old) = &old_row {
             let updated = sqlx::query(
-                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND predicate IS NULL AND superseded_by IS NULL",
+                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND space_id=$6 AND predicate IS NULL AND superseded_by IS NULL",
             )
             .bind(valid_from)
             .bind(id)
             .bind(old.id)
             .bind(&actor.tenant_id)
             .bind(actor.user_id.to_string())
+            .bind(space_id)
             .execute(&mut *tx)
             .await?;
             if updated.rows_affected() == 0 {
@@ -357,14 +368,15 @@ pub async fn create_memory(
         sqlx::query(
             r#"
             INSERT INTO memories
-              (id, tenant_id, user_id, agent_id, kind, text, valid_from, valid_to,
+              (id, tenant_id, user_id, space_id, agent_id, kind, text, valid_from, valid_to,
                supersedes_id, source, content_hash, embedding_model)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
             "#,
         )
         .bind(id)
         .bind(&actor.tenant_id)
         .bind(actor.user_id.to_string())
+        .bind(space_id)
         .bind(&agent_id)
         .bind(&kind)
         .bind(&text)
@@ -381,6 +393,7 @@ pub async fn create_memory(
             id,
             tenant_id: actor.tenant_id.clone(),
             user_id: actor.user_id.to_string(),
+            space_id,
             kind: kind.clone(),
             text: text.clone(),
             subject_id: None,
@@ -447,7 +460,7 @@ pub async fn create_memory(
         &actor.actor_email,
         "memory.create",
         Some(&id.to_string()),
-        json!({"kind": kind, "user_id": actor.user_id, "impersonating": actor.impersonating}),
+        json!({"kind": kind, "space_id": space_id, "user_id": actor.user_id, "impersonating": actor.impersonating}),
     )
     .await;
     Ok(new_row)
@@ -455,6 +468,7 @@ pub async fn create_memory(
 
 pub struct PreparedMemory {
     pub id: Uuid,
+    pub space_id: Uuid,
     kind: String,
     text: String,
     valid_from: OffsetDateTime,
@@ -474,6 +488,7 @@ pub fn memory_row_from_prepared(
         id: p.id,
         tenant_id: actor.tenant_id.clone(),
         user_id: actor.user_id.to_string(),
+        space_id: p.space_id,
         kind: p.kind.clone(),
         text: p.text.clone(),
         subject_id: None,
@@ -500,6 +515,7 @@ pub async fn prepare_memories(
     state: &AppState,
     actor: &AuthUser,
     reqs: &[CreateMemoryRequest],
+    fallback_space: Option<Uuid>,
 ) -> Result<Vec<PreparedMemory>, ApiError> {
     if reqs.is_empty() {
         return Err(ApiError::validation("memories must not be empty"));
@@ -567,8 +583,18 @@ pub async fn prepare_memories(
             }
             None => return Err(ApiError::validation("text is required")),
         };
+        let space_id =
+            spaces::resolve_item_space(state, actor, req.space_id, fallback_space).await?;
         texts.push(text.clone());
-        metas.push((kind, text, valid_from, valid_to, req.supersedes, source));
+        metas.push((
+            kind,
+            text,
+            valid_from,
+            valid_to,
+            req.supersedes,
+            source,
+            space_id,
+        ));
     }
 
     let dense_vecs = state.embedder.embed_batched(&texts).await.map_err(|e| {
@@ -585,9 +611,10 @@ pub async fn prepare_memories(
     }
     drop(dense_vecs);
     let mut prepared = Vec::with_capacity(metas.len());
-    for (kind, text, valid_from, valid_to, supersedes, source) in metas {
+    for (kind, text, valid_from, valid_to, supersedes, source, space_id) in metas {
         prepared.push(PreparedMemory {
             id: new_id(),
+            space_id,
             kind,
             content_hash: crate::auth::sha256_bytes(text.as_bytes()),
             text,
@@ -650,6 +677,11 @@ pub async fn insert_prepared_memories(
             if old.superseded_by.is_some() {
                 return Err(ApiError::Superseded("memory is already superseded".into()));
             }
+            if old.space_id != p.space_id {
+                return Err(ApiError::Conflict(
+                    "cannot supersede a memory in another space".into(),
+                ));
+            }
             if p.valid_from <= old.valid_from {
                 return Err(ApiError::validation(
                     "valid_from must be after the superseded memory's valid_from",
@@ -663,13 +695,14 @@ pub async fn insert_prepared_memories(
                 }
             }
             let updated = sqlx::query(
-                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND predicate IS NULL AND superseded_by IS NULL",
+                "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND space_id=$6 AND predicate IS NULL AND superseded_by IS NULL",
             )
             .bind(p.valid_from)
             .bind(p.id)
             .bind(old.id)
             .bind(&actor.tenant_id)
             .bind(&user_id)
+            .bind(p.space_id)
             .execute(&mut **tx)
             .await?;
             if updated.rows_affected() == 0 {
@@ -679,14 +712,15 @@ pub async fn insert_prepared_memories(
         sqlx::query(
             r#"
             INSERT INTO memories
-              (id, tenant_id, user_id, agent_id, kind, text, valid_from, valid_to,
+              (id, tenant_id, user_id, space_id, agent_id, kind, text, valid_from, valid_to,
                supersedes_id, source, content_hash, embedding_model, created_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
             "#,
         )
         .bind(p.id)
         .bind(&actor.tenant_id)
         .bind(&user_id)
+        .bind(p.space_id)
         .bind(&p.agent_id)
         .bind(&p.kind)
         .bind(&p.text)
@@ -731,9 +765,10 @@ pub async fn create_memories_batch(
     state: &AppState,
     actor: &AuthUser,
     reqs: &[CreateMemoryRequest],
+    batch_space: Option<Uuid>,
     idem: Option<IdempotencyMeta<'_>>,
 ) -> Result<Value, ApiError> {
-    let prepared = prepare_memories(state, actor, reqs).await?;
+    let prepared = prepare_memories(state, actor, reqs, batch_space).await?;
     let now = OffsetDateTime::now_utc();
     let preview: Vec<MemoryRow> = prepared
         .iter()
@@ -773,6 +808,7 @@ pub async fn delete_memories_batch(
     actor: &AuthUser,
     ids: &[Uuid],
     batch_id: &str,
+    space_filter: Option<Uuid>,
     idem: Option<IdempotencyMeta<'_>>,
 ) -> Result<Value, ApiError> {
     if ids.is_empty() {
@@ -790,11 +826,12 @@ pub async fn delete_memories_batch(
         }
     }
     let found: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL",
+        "SELECT id FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4) AND predicate IS NULL",
     )
     .bind(ids)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .fetch_all(&state.pool)
     .await?;
     if found.len() != ids.len() {
@@ -821,11 +858,12 @@ pub async fn delete_memories_batch(
     });
     let mut tx = state.pool.begin().await?;
     let res = sqlx::query(
-        "DELETE FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL",
+        "DELETE FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4) AND predicate IS NULL",
     )
     .bind(ids)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .execute(&mut *tx)
     .await?;
     if res.rows_affected() != ids.len() as u64 {
@@ -857,6 +895,7 @@ pub async fn delete_memories_batch(
 pub struct ListMemoryParams {
     pub kinds: Option<Vec<String>>,
     pub source: Option<String>,
+    pub space_id: Option<Uuid>,
     pub as_of: OffsetDateTime,
     pub limit: usize,
     pub offset: usize,
@@ -873,6 +912,7 @@ pub async fn list_memories(
              AND predicate IS NULL
              AND ($3::text[] IS NULL OR kind = ANY($3))
              AND ($4::text IS NULL OR source=$4)
+             AND ($8::uuid IS NULL OR space_id=$8)
              AND valid_from <= $5 AND (valid_to IS NULL OR valid_to > $5)
            ORDER BY created_at DESC, id DESC
            LIMIT $6 OFFSET $7"#
@@ -884,6 +924,7 @@ pub async fn list_memories(
     .bind(p.as_of)
     .bind((p.limit + 1) as i64)
     .bind(p.offset as i64)
+    .bind(p.space_id)
     .fetch_all(&state.pool)
     .await?;
     let has_more = rows.len() > p.limit;
@@ -892,17 +933,28 @@ pub async fn list_memories(
     Ok((rows, has_more))
 }
 
+#[allow(dead_code)]
 pub async fn get_memory_row(
     state: &AppState,
     actor: &AuthUser,
     id: Uuid,
 ) -> Result<MemoryRow, ApiError> {
+    get_memory_row_in_space(state, actor, id, None).await
+}
+
+pub async fn get_memory_row_in_space(
+    state: &AppState,
+    actor: &AuthUser,
+    id: Uuid,
+    space_filter: Option<Uuid>,
+) -> Result<MemoryRow, ApiError> {
     let row: Option<MemoryRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL"
+        "SELECT {MEMORY_COLS} FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4) AND predicate IS NULL"
     )))
     .bind(id)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .fetch_optional(&state.pool)
     .await?;
     row.ok_or_else(|| ApiError::not_found("memory not found"))
@@ -925,8 +977,13 @@ pub async fn memory_detail_json(
 
 /// Hard delete a text memory: remove its Qdrant point, then the row. Any
 /// external failure restores what was removed and returns 503.
-pub async fn delete_memory(state: &AppState, actor: &AuthUser, id: Uuid) -> Result<(), ApiError> {
-    let row = get_memory_row(state, actor, id).await?;
+pub async fn delete_memory(
+    state: &AppState,
+    actor: &AuthUser,
+    id: Uuid,
+    space_filter: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let row = get_memory_row_in_space(state, actor, id, space_filter).await?;
     let vectors_map = vectors::retrieve_vectors(state, &[id]).await?;
     let dense = vectors_map.get(&id).cloned();
     let payload = valid_memory_payload(&row);
@@ -934,11 +991,12 @@ pub async fn delete_memory(state: &AppState, actor: &AuthUser, id: Uuid) -> Resu
     vectors::delete_points(state, &[id]).await?;
 
     let del = sqlx::query(
-        "DELETE FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND predicate IS NULL",
+        "DELETE FROM memories WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4) AND predicate IS NULL",
     )
     .bind(id)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .execute(&state.pool)
     .await;
     if let Err(e) = del {
@@ -992,6 +1050,7 @@ mod tests {
             id: Uuid::nil(),
             tenant_id: "t".into(),
             user_id: "u".into(),
+            space_id: Uuid::nil(),
             kind: "fact".into(),
             text: "hello".into(),
             subject_id: None,

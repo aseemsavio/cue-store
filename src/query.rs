@@ -14,6 +14,7 @@ use crate::memories::{self, MemoryRow};
 use crate::models::{
     includes_from_vec, parse_time_field, FiltersInput, QueryRequest, MEMORY_KINDS, QUERY_INCLUDES,
 };
+use crate::spaces;
 use crate::vectors::{self, scope_filter};
 
 pub const QUERY_MEMORY_FIELDS: &[&str] = &[
@@ -25,7 +26,7 @@ pub const QUERY_MEMORY_FIELDS: &[&str] = &[
     "created_at",
 ];
 
-const CHUNK_HIT_COLS: &str = "c.id AS id, c.doc_version_id AS doc_version_id, c.tenant_id AS tenant_id, c.chunk_no AS chunk_no, c.section AS section, c.text AS text, c.sha256 AS sha256, v.doc_id AS doc_id, v.version AS version, v.title AS title, v.valid_from AS valid_from, v.valid_to AS valid_to";
+const CHUNK_HIT_COLS: &str = "c.id AS id, c.doc_version_id AS doc_version_id, c.tenant_id AS tenant_id, d.space_id AS space_id, c.chunk_no AS chunk_no, c.section AS section, c.text AS text, c.sha256 AS sha256, v.doc_id AS doc_id, v.version AS version, v.title AS title, v.valid_from AS valid_from, v.valid_to AS valid_to";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ChunkHit {
@@ -33,6 +34,7 @@ pub struct ChunkHit {
     pub doc_version_id: Uuid,
     #[allow(dead_code)]
     pub tenant_id: String,
+    pub space_id: Uuid,
     pub chunk_no: i32,
     pub section: Option<String>,
     pub text: String,
@@ -50,11 +52,17 @@ struct PreparedFilters {
     kinds: Option<Vec<String>>,
     source: Option<String>,
     ids: Option<Vec<Uuid>>,
+    space_id: Option<Uuid>,
     memory_only: bool,
 }
 
 impl PreparedFilters {
     fn matches_memory(&self, row: &MemoryRow) -> bool {
+        if let Some(space_id) = self.space_id {
+            if row.space_id != space_id {
+                return false;
+            }
+        }
         if let Some(kinds) = &self.kinds {
             if !kinds.iter().any(|k| k == &row.kind) {
                 return false;
@@ -75,6 +83,11 @@ impl PreparedFilters {
     fn matches_chunk(&self, row: &ChunkHit) -> bool {
         if self.memory_only {
             return false;
+        }
+        if let Some(space_id) = self.space_id {
+            if row.space_id != space_id {
+                return false;
+            }
         }
         if let Some(ids) = &self.ids {
             if !ids.contains(&row.id) && !ids.contains(&row.doc_id) {
@@ -98,13 +111,17 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-fn prepare_filters(filters: Option<&FiltersInput>) -> Result<PreparedFilters, ApiError> {
+fn prepare_filters(
+    filters: Option<&FiltersInput>,
+    space_id: Option<Uuid>,
+) -> Result<PreparedFilters, ApiError> {
     let f = match filters {
         None => {
             return Ok(PreparedFilters {
                 kinds: None,
                 source: None,
                 ids: None,
+                space_id,
                 memory_only: false,
             })
         }
@@ -140,6 +157,7 @@ fn prepare_filters(filters: Option<&FiltersInput>) -> Result<PreparedFilters, Ap
         kinds,
         source,
         ids,
+        space_id,
         memory_only,
     })
 }
@@ -163,6 +181,9 @@ async fn qdrant_filter(
     if let Some(ids) = &pf.ids {
         extra.push(json!({"has_id": ids.iter().map(|u| u.to_string()).collect::<Vec<_>>()}));
     }
+    if let Some(space_id) = pf.space_id {
+        extra.push(json!({"key": "space_id", "match": {"value": space_id.to_string()}}));
+    }
     scope_filter(tenant_id, user_id, as_of, extra)
 }
 
@@ -178,13 +199,14 @@ async fn memories_by_ids(
         return Ok(out);
     }
     let rows: Vec<MemoryRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {} FROM memories WHERE tenant_id=$1 AND user_id=$2 AND predicate IS NULL AND id = ANY($3) AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4)",
+        "SELECT {} FROM memories WHERE tenant_id=$1 AND user_id=$2 AND predicate IS NULL AND id = ANY($3) AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4) AND ($5::uuid IS NULL OR space_id=$5)",
         memories::MEMORY_COLS
     )))
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
     .bind(ids)
     .bind(as_of)
+    .bind(pf.space_id)
     .fetch_all(&state.pool)
     .await?;
     for r in rows {
@@ -213,13 +235,15 @@ async fn chunks_by_ids(
            JOIN documents d ON d.id = v.doc_id
            WHERE c.tenant_id=$1 AND v.user_id=$2 AND d.user_id=$2
              AND c.id = ANY($3)
-             AND v.valid_from <= $4 AND (v.valid_to IS NULL OR v.valid_to > $4)"#
+             AND v.valid_from <= $4 AND (v.valid_to IS NULL OR v.valid_to > $4)
+             AND ($5::uuid IS NULL OR d.space_id=$5)"#
     );
     let rows: Vec<ChunkHit> = sqlx::query_as(safe_sql(sql))
         .bind(&actor.tenant_id)
         .bind(actor.user_id.to_string())
         .bind(ids)
         .bind(as_of)
+        .bind(pf.space_id)
         .fetch_all(&state.pool)
         .await?;
     for r in rows {
@@ -244,6 +268,10 @@ fn push_memory_filters(qb: &mut QueryBuilder<sqlx::Postgres>, alias: &str, pf: &
         qb.push(format!(" AND {alias}.id = ANY("));
         qb.push_bind(ids.clone());
         qb.push(")");
+    }
+    if let Some(space_id) = pf.space_id {
+        qb.push(format!(" AND {alias}.space_id = "));
+        qb.push_bind(space_id);
     }
 }
 
@@ -321,6 +349,10 @@ async fn lexical_chunks(
         qb.push(") OR v.doc_id = ANY(");
         qb.push_bind(ids.clone());
         qb.push("))");
+    }
+    if let Some(space_id) = pf.space_id {
+        qb.push(" AND d.space_id = ");
+        qb.push_bind(space_id);
     }
     if !tokens.is_empty() {
         qb.push(" AND (");
@@ -449,10 +481,33 @@ pub async fn run_query(
     let include = includes_from_vec(req.include.as_ref(), QUERY_INCLUDES)?;
     let include_memories = include.iter().any(|x| x == "memories");
     let include_chunks = include.iter().any(|x| x == "chunks");
-    let offset = cursor::offset_from_cursor(&cfg.cursor_hmac_secret, req.cursor.as_deref())?;
-
-    let pf = prepare_filters(req.filters.as_ref())?;
+    if let (Some(a), Some(b)) = (req.space_id, req.filters.as_ref().and_then(|f| f.space_id)) {
+        if a != b {
+            return Err(ApiError::validation(
+                "space_id conflicts with filters.space_id",
+            ));
+        }
+    }
+    let requested_space = req
+        .space_id
+        .or_else(|| req.filters.as_ref().and_then(|f| f.space_id));
+    let space_id = spaces::resolve_read_space(state, actor, requested_space).await?;
+    let pf = prepare_filters(req.filters.as_ref(), space_id)?;
     let q = req.q.as_deref().map(str::trim).unwrap_or("").to_string();
+    let cursor_binding = serde_json::to_string(&json!({
+        "q": q,
+        "space_id": pf.space_id,
+        "kinds": pf.kinds,
+        "source": pf.source,
+        "ids": pf.ids,
+        "include": include.clone(),
+    }))
+    .unwrap_or_default();
+    let offset = cursor::offset_from_cursor_bound(
+        &cfg.cursor_hmac_secret,
+        req.cursor.as_deref(),
+        &cursor_binding,
+    )?;
     let request_limit = (limit * 4).clamp(40, 200);
 
     let mut degraded = false;
@@ -635,9 +690,10 @@ pub async fn run_query(
     let more_available = skipped.len() > chosen_items.len();
     let truncated = truncated_budget || more_available;
     let next_cursor = if more_available {
-        Some(cursor::cursor_for_offset(
+        Some(cursor::cursor_for_offset_bound(
             &cfg.cursor_hmac_secret,
             offset + chosen_items.len(),
+            &cursor_binding,
         ))
     } else {
         None
@@ -668,6 +724,7 @@ pub async fn run_query(
                 let score = score_map.get(id).copied().unwrap_or(0.0);
                 chunk_items.push(json!({
                     "id": c.id,
+                    "space_id": c.space_id,
                     "chunk_id": c.id,
                     "document_id": c.doc_id,
                     "doc_id": c.doc_id,

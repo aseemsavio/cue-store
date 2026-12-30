@@ -13,6 +13,7 @@ use crate::graph::{self, MemoryGraphInput};
 use crate::ids::{new_id, rfc3339};
 use crate::memories::{self, MemoryRow, MEMORY_COLS};
 use crate::models::{parse_time_field, CreateRelationRequest, EntityRef, TraverseRequest};
+use crate::spaces;
 use crate::vectors::{self, PointInput, FAR_FUTURE_TS};
 
 pub const MAX_RELATION_BATCH: usize = 100;
@@ -68,6 +69,7 @@ async fn lookup_entity_by_id(
 
 struct PreparedRelation {
     id: Uuid,
+    space_id: Uuid,
     subject: ResolvedEntity,
     predicate: String,
     object: ResolvedEntity,
@@ -84,6 +86,7 @@ async fn prepare_relation(
     state: &AppState,
     actor: &AuthUser,
     req: &CreateRelationRequest,
+    fallback_space: Option<Uuid>,
 ) -> Result<PreparedRelation, ApiError> {
     let cfg = &state.config;
     let valid_from = parse_time_field(req.valid_from.as_deref(), "valid_from")?
@@ -115,10 +118,12 @@ async fn prepare_relation(
         )));
     }
     let id = new_id();
+    let space_id = spaces::resolve_item_space(state, actor, req.space_id, fallback_space).await?;
     let content_hash = auth::sha256_bytes(text.as_bytes());
     let sparse = sparse_bm25(&text);
     Ok(PreparedRelation {
         id,
+        space_id,
         subject,
         predicate,
         object,
@@ -135,6 +140,7 @@ async fn prepare_relation(
 pub fn relation_json(row: &MemoryRow, as_of: OffsetDateTime) -> Value {
     json!({
         "id": row.id,
+        "space_id": row.space_id,
         "subject": {"id": row.subject_id, "name": row.subject_label},
         "predicate": row.predicate,
         "object": {"id": row.object_id, "name": row.object_label},
@@ -171,6 +177,7 @@ fn graph_input<'a>(
     MemoryGraphInput {
         tenant_id,
         user_id,
+        space_id: row.space_id,
         memory_id: row.id,
         kind: RELATION_KIND,
         predicate: &prepared.predicate,
@@ -277,6 +284,7 @@ async fn reindex_relation_graph(state: &AppState, row: &MemoryRow) -> Result<(),
         &MemoryGraphInput {
             tenant_id: &row.tenant_id,
             user_id: &row.user_id,
+            space_id: row.space_id,
             memory_id: row.id,
             kind: &row.kind,
             predicate,
@@ -303,6 +311,7 @@ pub async fn create_relations(
     state: &AppState,
     actor: &AuthUser,
     reqs: &[CreateRelationRequest],
+    batch_space: Option<Uuid>,
 ) -> Result<Vec<MemoryRow>, ApiError> {
     if reqs.is_empty() {
         return Err(ApiError::validation("relations must not be empty"));
@@ -314,7 +323,7 @@ pub async fn create_relations(
     }
     let mut prepared = Vec::with_capacity(reqs.len());
     for r in reqs {
-        prepared.push(prepare_relation(state, actor, r).await?);
+        prepared.push(prepare_relation(state, actor, r, batch_space).await?);
     }
     let mut supersede_ids: HashSet<Uuid> = HashSet::new();
     for p in &prepared {
@@ -389,6 +398,11 @@ pub async fn create_relations(
                         "relation is already superseded".into(),
                     ));
                 }
+                if old.space_id != p.space_id {
+                    return Err(ApiError::Conflict(
+                        "cannot supersede a relation in another space".into(),
+                    ));
+                }
                 if p.valid_from <= old.valid_from {
                     return Err(ApiError::validation(
                         "valid_from must be after the superseded relation's valid_from",
@@ -402,13 +416,14 @@ pub async fn create_relations(
                     }
                 }
                 let updated = sqlx::query(
-                    "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND predicate IS NOT NULL AND superseded_by IS NULL",
+                    "UPDATE memories SET valid_to=$1, superseded_by=$2, expired_at=now() WHERE id=$3 AND tenant_id=$4 AND user_id=$5 AND space_id=$6 AND predicate IS NOT NULL AND superseded_by IS NULL",
                 )
                 .bind(p.valid_from)
                 .bind(p.id)
                 .bind(old.id)
                 .bind(&actor.tenant_id)
                 .bind(&user_id)
+                .bind(p.space_id)
                 .execute(&mut *tx)
                 .await?;
                 if updated.rows_affected() == 0 {
@@ -420,15 +435,16 @@ pub async fn create_relations(
             sqlx::query(
                 r#"
                 INSERT INTO memories
-                  (id, tenant_id, user_id, agent_id, kind, text, subject_id, predicate, object_id,
+                  (id, tenant_id, user_id, space_id, agent_id, kind, text, subject_id, predicate, object_id,
                    subject_label, object_label, valid_from, valid_to, supersedes_id, source,
                    content_hash, embedding_model, created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
                 "#,
             )
             .bind(p.id)
             .bind(&actor.tenant_id)
             .bind(&user_id)
+            .bind(p.space_id)
             .bind(&actor.agent)
             .bind(RELATION_KIND)
             .bind(&p.text)
@@ -459,6 +475,7 @@ pub async fn create_relations(
             id: p.id,
             tenant_id: actor.tenant_id.clone(),
             user_id: user_id.clone(),
+            space_id: p.space_id,
             kind: RELATION_KIND.to_string(),
             text: p.text.clone(),
             subject_id: Some(p.subject.id),
@@ -553,6 +570,7 @@ pub struct ListRelationsParams {
     pub object_id: Option<Uuid>,
     pub predicate: Option<String>,
     pub source: Option<String>,
+    pub space_id: Option<Uuid>,
     pub as_of: OffsetDateTime,
     pub limit: usize,
     pub offset: usize,
@@ -571,6 +589,7 @@ pub async fn list_relations(
              AND ($4::uuid IS NULL OR object_id=$4)
              AND ($5::text IS NULL OR predicate=$5)
              AND ($6::text IS NULL OR source=$6)
+             AND ($10::uuid IS NULL OR space_id=$10)
              AND valid_from <= $7 AND (valid_to IS NULL OR valid_to > $7)
            ORDER BY created_at DESC, id DESC
            LIMIT $8 OFFSET $9"#
@@ -584,6 +603,7 @@ pub async fn list_relations(
     .bind(p.as_of)
     .bind((p.limit + 1) as i64)
     .bind(p.offset as i64)
+    .bind(p.space_id)
     .fetch_all(&state.pool)
     .await?;
     let has_more = rows.len() > p.limit;
@@ -598,6 +618,7 @@ pub async fn delete_relations(
     state: &AppState,
     actor: &AuthUser,
     ids: &[Uuid],
+    space_filter: Option<Uuid>,
 ) -> Result<Vec<Uuid>, ApiError> {
     if ids.is_empty() {
         return Err(ApiError::validation("ids must not be empty"));
@@ -614,11 +635,12 @@ pub async fn delete_relations(
         }
     }
     let rows: Vec<MemoryRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {MEMORY_COLS} FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NOT NULL"
+        "SELECT {MEMORY_COLS} FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4) AND predicate IS NOT NULL"
     )))
     .bind(ids)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .fetch_all(&state.pool)
     .await?;
     if rows.len() != ids.len() {
@@ -677,11 +699,12 @@ pub async fn delete_relations(
     }
 
     let del = sqlx::query(
-        "DELETE FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND predicate IS NOT NULL",
+        "DELETE FROM memories WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4) AND predicate IS NOT NULL",
     )
     .bind(ids)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .execute(&state.pool)
     .await;
     match del {
@@ -755,6 +778,7 @@ pub async fn traverse_relations(
         None => None,
     };
     let resolved = resolve_entity_ref(state, &actor.tenant_id, &req.entity, false).await?;
+    let space_id = spaces::resolve_read_space(state, actor, req.space_id).await?;
     let paths = graph::traverse(
         state,
         &actor.tenant_id,
@@ -765,6 +789,7 @@ pub async fn traverse_relations(
         limit,
         predicate.as_deref(),
         &direction,
+        space_id,
     )
     .await?;
     let paths_json: Vec<Value> = paths
@@ -810,11 +835,14 @@ fn escape_like(s: &str) -> String {
     format!("%{escaped}%")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn list_entities(
     state: &AppState,
     tenant_id: &str,
+    user_id: &str,
     q: Option<&str>,
     entity_type: Option<&str>,
+    space_id: Option<Uuid>,
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<EntityRow>, bool), ApiError> {
@@ -828,13 +856,21 @@ pub async fn list_entities(
              AND ($2 = '' OR canonical_name ILIKE $3 ESCAPE '\' OR display_name ILIKE $3 ESCAPE '\'
                   OR EXISTS (SELECT 1 FROM unnest(aliases) a WHERE a ILIKE $3 ESCAPE '\'))
              AND ($4 = '' OR type = $4)
+             AND ($5::uuid IS NULL OR EXISTS (
+               SELECT 1 FROM memories m
+               WHERE m.tenant_id = entities.tenant_id AND m.user_id = $6
+                 AND m.space_id = $5 AND m.predicate IS NOT NULL
+                 AND (m.subject_id = entities.id OR m.object_id = entities.id)
+             ))
            ORDER BY created_at DESC, id DESC
-           LIMIT $5 OFFSET $6"#,
+           LIMIT $7 OFFSET $8"#,
     )
     .bind(tenant_id)
     .bind(q)
     .bind(&pat)
     .bind(entity_type)
+    .bind(space_id)
+    .bind(user_id)
     .bind((limit + 1) as i64)
     .bind(offset as i64)
     .fetch_all(&state.pool)
@@ -851,6 +887,7 @@ pub async fn get_entity_detail(
     id: Uuid,
     as_of: OffsetDateTime,
     limit: usize,
+    space_id: Option<Uuid>,
 ) -> Result<Value, ApiError> {
     let entity: Option<EntityRow> = sqlx::query_as(
         "SELECT id, type, canonical_name, display_name, aliases, created_at FROM entities WHERE id=$1 AND tenant_id=$2",
@@ -865,6 +902,7 @@ pub async fn get_entity_detail(
            WHERE tenant_id=$1 AND user_id=$2
              AND predicate IS NOT NULL
              AND (subject_id=$3 OR object_id=$3)
+             AND ($6::uuid IS NULL OR space_id=$6)
              AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4)
            ORDER BY created_at DESC, id DESC
            LIMIT $5"#
@@ -874,6 +912,7 @@ pub async fn get_entity_detail(
     .bind(id)
     .bind(as_of)
     .bind(limit as i64)
+    .bind(space_id)
     .fetch_all(&state.pool)
     .await?;
     let relations: Vec<Value> = rows.iter().map(|r| relation_json(r, as_of)).collect();

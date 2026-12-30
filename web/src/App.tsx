@@ -19,6 +19,8 @@ import { Admin } from './Admin'
 import { Search as SearchPage } from './Search'
 import { Graph as GraphPage } from './Graph'
 import { Logo } from './Logo'
+import { SpaceProvider } from './space'
+import { SpaceSwitcher } from './SpaceSwitcher'
 
 type Page = 'storage' | 'search' | 'admin' | 'graph'
 type Theme = 'dark' | 'light'
@@ -167,7 +169,8 @@ export default function App() {
   const impersonating = user.impersonating
 
   return (
-    <div className="app-shell">
+    <SpaceProvider>
+      <div className="app-shell">
       <header className="topbar">
         <a
           className="brand"
@@ -183,6 +186,7 @@ export default function App() {
           </span>
           <span className="lbl">Cue Store</span>
         </a>
+        <SpaceSwitcher />
         <div className="spacer" />
         <button
           className={`iconbtn ${page === 'graph' ? 'on' : ''}`}
@@ -282,6 +286,7 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
-    </div>
+      </div>
+    </SpaceProvider>
   )
 }

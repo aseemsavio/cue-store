@@ -108,9 +108,10 @@ pub async fn ensure_collection(state: &AppState) -> Result<(), ApiError> {
         }
     }
     // Payload indexes are required for fast tenant/scope/validity filtering.
-    let indexes: [(&str, &str); 13] = [
+    let indexes: [(&str, &str); 14] = [
         ("tenant_id", "keyword"),
         ("user_id", "keyword"),
+        ("space_id", "keyword"),
         ("kind", "keyword"),
         ("memory_kind", "keyword"),
         ("predicate", "keyword"),
@@ -211,13 +212,13 @@ pub async fn count_for_scope(
     state: &AppState,
     tenant_id: &str,
     user_id: &str,
+    space_id: Option<Uuid>,
 ) -> Result<i64, ApiError> {
-    let filter = scope_filter(
-        tenant_id,
-        user_id,
-        time::OffsetDateTime::now_utc(),
-        Vec::new(),
-    );
+    let mut extra = Vec::new();
+    if let Some(space_id) = space_id {
+        extra.push(json!({"key": "space_id", "match": {"value": space_id.to_string()}}));
+    }
+    let filter = scope_filter(tenant_id, user_id, time::OffsetDateTime::now_utc(), extra);
     let body = json!({
         "filter": filter,
         "exact": true

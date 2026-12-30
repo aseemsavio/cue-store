@@ -41,6 +41,7 @@ import {
   type GraphTraversePath,
   type Whoami,
 } from './api'
+import { useSpaces } from './space'
 import {
   NODE_H,
   NODE_W,
@@ -394,6 +395,7 @@ export function Graph({ user }: { user: Whoami }) {
 }
 
 function GraphCanvas() {
+  const { spaceParam } = useSpaces()
   const navigate = useNavigate()
   const rf = useReactFlow()
   const rfRef = useRef(rf)
@@ -590,7 +592,10 @@ function GraphCanvas() {
 
     const run = async () => {
       try {
-        const response = await api.graphRelations({ limit: INITIAL_RELATION_LIMIT })
+        const response = await api.graphRelations({
+          limit: INITIAL_RELATION_LIMIT,
+          space_id: spaceParam,
+        })
         if (cancelled || generationRef.current !== generation) return
         const newIds = new Set<string>()
         ingestApiRelations(store, response.relations, newIds)
@@ -629,7 +634,7 @@ function GraphCanvas() {
     return () => {
       cancelled = true
     }
-  }, [reloadKey, commit])
+  }, [reloadKey, commit, spaceParam])
 
   const runExpand = async (id: string) => {
     const store = storeRef.current
@@ -640,6 +645,7 @@ function GraphCanvas() {
         depth: 1,
         direction: 'both',
         limit: TRAVERSE_LIMIT,
+        space_id: spaceParam,
       })
       if (!aliveRef.current || generationRef.current !== generation) return
       const newIds = new Set<string>()
@@ -758,7 +764,11 @@ function GraphCanvas() {
     setSearching(true)
     const timer = window.setTimeout(async () => {
       try {
-        const response = await api.graphEntities({ q: term, limit: 8 })
+        const response = await api.graphEntities({
+          q: term,
+          limit: 8,
+          space_id: spaceParam,
+        })
         if (!aliveRef.current || searchSeqRef.current !== seq) return
         setSearchResults(response.entities)
         setSearchOpen(true)
@@ -771,7 +781,7 @@ function GraphCanvas() {
       }
     }, 200)
     return () => window.clearTimeout(timer)
-  }, [query])
+  }, [query, spaceParam])
 
   const clearSelection = useCallback(() => {
     if (!selectedIdRef.current && !selectedRelRef.current) return
@@ -837,7 +847,10 @@ function GraphCanvas() {
     setDetailLoading(true)
     const generation = generationRef.current
     try {
-      const entityDetail = await api.graphEntity(id, { limit: 50 })
+      const entityDetail = await api.graphEntity(id, {
+        limit: 50,
+        space_id: spaceParam,
+      })
       if (!aliveRef.current || generationRef.current !== generation) return
       store.details.set(id, entityDetail)
       const existing = store.entities.get(id)

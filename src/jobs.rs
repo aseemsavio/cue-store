@@ -82,6 +82,18 @@ async fn execute_job(state: &AppState, job: &JobRow) -> Result<(), String> {
                         .map_err(|e| e.description())?;
                     Ok(())
                 }
+                "space" => {
+                    let id = job
+                        .payload
+                        .get("space_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or_else(|| "invalid space_id".to_string())?;
+                    graph::delete_space_memories(state, &job.tenant_id, id)
+                        .await
+                        .map_err(|e| e.description())?;
+                    Ok(())
+                }
                 other => Err(format!("unknown dgraph cleanup kind: {other}")),
             }
         }

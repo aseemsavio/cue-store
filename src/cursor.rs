@@ -70,12 +70,25 @@ pub fn decode(secret: &str, cursor: &str) -> Result<Value, ApiError> {
     serde_json::from_slice(&raw).map_err(|_| ApiError::validation("invalid cursor"))
 }
 
-pub fn offset_from_cursor(secret: &str, cursor: Option<&str>) -> Result<usize, ApiError> {
+/// Decode a cursor and enforce that it was issued for the same filter binding.
+/// Legacy v1 cursors without a binding remain readable.
+pub fn offset_from_cursor_bound(
+    secret: &str,
+    cursor: Option<&str>,
+    binding: &str,
+) -> Result<usize, ApiError> {
     match cursor {
         None => Ok(0),
         Some(c) if c.trim().is_empty() => Ok(0),
         Some(c) => {
             let v = decode(secret, c.trim())?;
+            if let Some(f) = v.get("f").and_then(|x| x.as_str()) {
+                if f != binding {
+                    return Err(ApiError::validation(
+                        "cursor does not match the current filters",
+                    ));
+                }
+            }
             let off = v
                 .get("o")
                 .and_then(|x| x.as_u64())
@@ -85,8 +98,11 @@ pub fn offset_from_cursor(secret: &str, cursor: Option<&str>) -> Result<usize, A
     }
 }
 
-pub fn cursor_for_offset(secret: &str, offset: usize) -> String {
-    encode(secret, &serde_json::json!({"o": offset, "v": 1}))
+pub fn cursor_for_offset_bound(secret: &str, offset: usize, binding: &str) -> String {
+    encode(
+        secret,
+        &serde_json::json!({"o": offset, "v": 2, "f": binding}),
+    )
 }
 
 /// Stable request hash used by idempotency keys: SHA-256 over method, path and raw body.

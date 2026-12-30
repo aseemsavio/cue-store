@@ -11,6 +11,7 @@ pub enum ApiError {
     InsufficientScope(String),
     Forbidden(String),
     NotFound(String),
+    Conflict(String),
     Superseded(String),
     IdempotencyMismatch(String),
     PayloadTooLarge(String),
@@ -35,6 +36,7 @@ impl ApiError {
             ApiError::InsufficientScope(_) => "insufficient_scope",
             ApiError::Forbidden(_) => "forbidden",
             ApiError::NotFound(_) => "not_found",
+            ApiError::Conflict(_) => "conflict",
             ApiError::Superseded(_) => "superseded",
             ApiError::IdempotencyMismatch(_) => "idempotency_mismatch",
             ApiError::PayloadTooLarge(_) => "payload_too_large",
@@ -51,7 +53,9 @@ impl ApiError {
             | ApiError::InsufficientScope(_)
             | ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::Superseded(_) | ApiError::IdempotencyMismatch(_) => StatusCode::CONFLICT,
+            ApiError::Conflict(_) | ApiError::Superseded(_) | ApiError::IdempotencyMismatch(_) => {
+                StatusCode::CONFLICT
+            }
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::IndexingUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -67,6 +71,7 @@ impl ApiError {
             | ApiError::InsufficientScope(m)
             | ApiError::Forbidden(m)
             | ApiError::NotFound(m)
+            | ApiError::Conflict(m)
             | ApiError::Superseded(m)
             | ApiError::IdempotencyMismatch(m)
             | ApiError::PayloadTooLarge(m)

@@ -27,6 +27,7 @@ mod observability;
 mod outbox;
 mod query;
 mod relations;
+mod spaces;
 mod vectors;
 mod webauth;
 
@@ -72,6 +73,16 @@ fn build_router(state: Arc<AppState>) -> Router {
     let v1 = Router::new()
         .route("/whoami", get(api::whoami))
         .route("/stats", get(api::stats_handler))
+        .route(
+            "/spaces",
+            get(api::list_spaces_handler).post(api::create_space_handler),
+        )
+        .route(
+            "/spaces/{id}",
+            get(api::get_space_handler)
+                .patch(api::update_space_handler)
+                .delete(api::delete_space_handler),
+        )
         .route("/admin/users", get(api::admin_users))
         .route(
             "/api-keys",

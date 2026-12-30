@@ -27,8 +27,11 @@ Storage dashboard with counts for memories, graph, entities, vectors, documents,
 
 ## Features
 
-- **MCP with OAuth 2.1**: Streamable HTTP at `/mcp`; 16 tools for memories, documents,
-  graph relations, and batch writes. Built-in browser OAuth flow with dynamic client
+- **Spaces**: per-user spaces for memories, relations, and documents with an immutable
+  Default space and a Global view across all spaces. Full CRUD in the web space selector,
+  REST, and MCP; deleting a space cascades and cleans all stores.
+- **MCP with OAuth 2.1**: Streamable HTTP at `/mcp`; 20 tools for memories, documents,
+  graph relations, spaces, and batch writes. Built-in browser OAuth flow with dynamic client
   registration, PKCE S256, consent, EdDSA tokens, and rotating refresh tokens.
 - **REST API with API keys**: `/v1/*` for tools and services. Scoped `csk_...` keys are
   non-admin, revocable, and expiring. OIDC bearer tokens work directly too.
@@ -106,10 +109,11 @@ be pre-registered with:
 cue-store oauth-client add --name ... --redirect-uri ...
 ```
 
-Tools (16): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
+Tools (20): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
 `create_document`, `add_document_version`, `get_document`, `delete_document`,
 `remember_relations`, `query_graph`, `forget_relations`, `remember_memories`,
-`forget_memories`, `create_documents`, `add_document_versions`.
+`forget_memories`, `create_documents`, `add_document_versions`, `create_space`,
+`list_spaces`, `update_space`, `delete_space`.
 
 ## Use the API
 
