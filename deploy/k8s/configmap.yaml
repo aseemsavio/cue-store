@@ -16,6 +16,7 @@ data:
   # Internal in-cluster dependency URLs.
   QDRANT_URL: "http://qdrant:6333"
   QDRANT_COLLECTION: "memories_v1"
+  QDRANT_ENTITIES_COLLECTION: "entities_v1"
   DGRAPH_URL: "http://dgraph:8080"
   # Point this at your TEI deployment (external service or the pinned
   # ghcr.io/huggingface/text-embeddings-inference:cpu-1.8.2 container).

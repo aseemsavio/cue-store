@@ -22,12 +22,13 @@ use crate::models::{
     get_includes, parse_json, parse_time_field, AddVersionRequest, AddVersionsBatchRequest,
     BatchDeleteRelationsRequest, CreateApiKeyRequest, CreateDocumentRequest,
     CreateDocumentsBatchRequest, CreateImportRequest, CreateMemoriesBatchRequest,
-    CreateMemoryRequest, CreateRelationRequest, CreateRelationsBatchRequest,
+    CreateMemoryRequest, CreateRelationRequest, CreateRelationsBatchRequest, CreateSpaceRequest,
     DeleteDocumentsBatchRequest, DeleteMemoriesBatchRequest, QueryRequest, TraverseRequest,
-    DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
+    UpdateSpaceRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES, MEMORY_KINDS,
 };
 use crate::query;
 use crate::relations::{self, ListRelationsParams};
+use crate::spaces;
 use crate::vectors;
 
 async fn require_user(
@@ -56,6 +57,17 @@ fn parse_query_params(uri: &Uri, allowed: &[&str]) -> Result<HashMap<String, Str
 
 fn parse_uuid_param(raw: &str, what: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw.trim()).map_err(|_| ApiError::validation(format!("{what} must be a UUID")))
+}
+
+fn optional_space_param(params: &HashMap<String, String>) -> Result<Option<Uuid>, ApiError> {
+    match params
+        .get("space_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Ok(Some(parse_uuid_param(raw, "space_id")?)),
+        None => Ok(None),
+    }
 }
 
 fn csv_param(v: Option<&String>) -> Option<Vec<String>> {
@@ -382,8 +394,12 @@ struct StatsRow {
 pub async fn stats_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Result<Json<Value>, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
+    let params = parse_query_params(&uri, &["space_id"])?;
+    let requested = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested).await?;
     let user_id = actor.user_id.to_string();
     let row: StatsRow = sqlx::query_as(
         r#"WITH active_memories AS (
@@ -391,6 +407,7 @@ pub async fn stats_handler(
              FROM memories
              WHERE tenant_id=$1 AND user_id=$2
                AND predicate IS NULL
+               AND ($3::uuid IS NULL OR space_id=$3)
                AND valid_from <= now() AND (valid_to IS NULL OR valid_to > now())
            ),
            active_relations AS (
@@ -398,6 +415,7 @@ pub async fn stats_handler(
              FROM memories
              WHERE tenant_id=$1 AND user_id=$2
                AND predicate IS NOT NULL
+               AND ($3::uuid IS NULL OR space_id=$3)
                AND valid_from <= now() AND (valid_to IS NULL OR valid_to > now())
            ),
            memory_counts AS (
@@ -419,18 +437,24 @@ pub async fn stats_handler(
              mc.memories, mc.facts, mc.preferences, mc.events, mc.skills, mc.notes,
              (SELECT count(*) FROM active_relations) AS relations,
              (SELECT count(DISTINCT entity_id) FROM scoped_entities) AS entities,
-             (SELECT count(*) FROM documents WHERE tenant_id=$1 AND user_id=$2) AS documents,
-             (SELECT count(*) FROM document_versions WHERE tenant_id=$1 AND user_id=$2) AS versions,
+             (SELECT count(*) FROM documents WHERE tenant_id=$1 AND user_id=$2
+                AND ($3::uuid IS NULL OR space_id=$3)) AS documents,
+             (SELECT count(*) FROM document_versions dv JOIN documents d ON d.id=dv.doc_id
+                WHERE dv.tenant_id=$1 AND dv.user_id=$2 AND d.tenant_id=$1 AND d.user_id=$2
+                  AND ($3::uuid IS NULL OR d.space_id=$3)) AS versions,
              (SELECT count(*) FROM chunks c JOIN document_versions dv ON dv.id=c.doc_version_id
-              WHERE dv.tenant_id=$1 AND dv.user_id=$2) AS chunks
+                JOIN documents d ON d.id=dv.doc_id
+                WHERE dv.tenant_id=$1 AND dv.user_id=$2 AND d.tenant_id=$1 AND d.user_id=$2
+                  AND ($3::uuid IS NULL OR d.space_id=$3)) AS chunks
            FROM memory_counts mc"#,
     )
     .bind(&actor.tenant_id)
     .bind(&user_id)
+    .bind(space_id)
     .fetch_one(&state.pool)
     .await?;
     let fallback_vectors = row.memories.saturating_add(row.chunks);
-    let vectors = vectors::count_for_scope(&state, &actor.tenant_id, &user_id)
+    let vectors = vectors::count_for_scope(&state, &actor.tenant_id, &user_id, space_id)
         .await
         .unwrap_or(fallback_vectors);
     Ok(Json(json!({
@@ -449,6 +473,64 @@ pub async fn stats_handler(
         "chunks": row.chunks,
         "vectors": vectors,
     })))
+}
+
+// ---------------- Spaces ----------------
+
+pub async fn list_spaces_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let _ = spaces::ensure_default_space(&state, &actor).await?;
+    let out = spaces::list_spaces(&state, &actor).await?;
+    Ok(Json(out))
+}
+
+pub async fn create_space_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let req: CreateSpaceRequest = parse_json(&body)?;
+    let out = spaces::create_space(&state, &actor, &req).await?;
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+pub async fn get_space_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let id = parse_uuid_param(&id, "space id")?;
+    let out = spaces::get_space(&state, &actor, id).await?;
+    Ok(Json(out))
+}
+
+pub async fn update_space_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let id = parse_uuid_param(&id, "space id")?;
+    let req: UpdateSpaceRequest = parse_json(&body)?;
+    let out = spaces::update_space(&state, &actor, id, &req).await?;
+    Ok(Json(out))
+}
+
+pub async fn delete_space_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let actor = require_user(&state, &headers, false).await?;
+    let id = parse_uuid_param(&id, "space id")?;
+    spaces::delete_space(&state, &actor, id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 pub async fn admin_users(
@@ -750,7 +832,7 @@ pub async fn list_memories_handler(
     let params = parse_query_params(
         &uri,
         &[
-            "kind", "kinds", "source", "as_of", "limit", "cursor", "include",
+            "kind", "kinds", "source", "space_id", "as_of", "limit", "cursor", "include",
         ],
     )?;
     let kinds = match (
@@ -793,9 +875,18 @@ pub async fn list_memories_handler(
             n
         }
     };
-    let offset = cursor::offset_from_cursor(
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    let cursor_binding = serde_json::to_string(&json!({
+        "kinds": kinds,
+        "source": source,
+        "space_id": space_id,
+    }))
+    .unwrap_or_default();
+    let offset = cursor::offset_from_cursor_bound(
         &state.config.cursor_hmac_secret,
         params.get("cursor").map(|s| s.as_str()),
+        &cursor_binding,
     )?;
     let include = get_includes(
         params.get("include").map(|s| s.as_str()),
@@ -824,6 +915,7 @@ pub async fn list_memories_handler(
         &ListMemoryParams {
             kinds: kinds.map(|v| v.into_iter().map(|k| k.to_lowercase()).collect()),
             source,
+            space_id,
             as_of,
             limit,
             offset,
@@ -841,9 +933,10 @@ pub async fn list_memories_handler(
         items.push(v);
     }
     let next_cursor = if has_more {
-        Some(cursor::cursor_for_offset(
+        Some(cursor::cursor_for_offset_bound(
             &state.config.cursor_hmac_secret,
             offset + items.len(),
+            &cursor_binding,
         ))
     } else {
         None
@@ -860,14 +953,16 @@ pub async fn get_memory_handler(
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_MEMORIES_READ)?;
     let id = parse_uuid_param(&id, "memory id")?;
-    let params = parse_query_params(&uri, &["include", "as_of"])?;
+    let params = parse_query_params(&uri, &["include", "as_of", "space_id"])?;
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
     let include = match params.get("include") {
         None => MEMORY_GET_INCLUDES.iter().map(|s| s.to_string()).collect(),
         Some(s) => get_includes(Some(s.as_str()), MEMORY_GET_INCLUDES)?,
     };
     let as_of = parse_time_field(params.get("as_of").map(|s| s.as_str()), "as_of")?
         .unwrap_or_else(OffsetDateTime::now_utc);
-    let row = memories::get_memory_row(&state, &actor, id).await?;
+    let row = memories::get_memory_row_in_space(&state, &actor, id, space_id).await?;
     let v = memories::memory_detail_json(&state, &row, &include, as_of).await;
     Ok(Json(v))
 }
@@ -876,11 +971,15 @@ pub async fn delete_memory_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Result<Response, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_MEMORIES_DELETE)?;
     let id = parse_uuid_param(&id, "memory id")?;
-    memories::delete_memory(&state, &actor, id).await?;
+    let params = parse_query_params(&uri, &["space_id"])?;
+    let requested_space = optional_space_param(&params)?;
+    let space_filter = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    memories::delete_memory(&state, &actor, id, space_filter).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -915,9 +1014,12 @@ pub async fn create_memories_batch_handler(
             return Ok(replay_response(status, body));
         }
         let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
-        memories::create_memories_batch(&state, &actor, &req.memories, Some(meta)).await?
+        let batch_space = req.space_id;
+        memories::create_memories_batch(&state, &actor, &req.memories, batch_space, Some(meta))
+            .await?
     } else {
-        memories::create_memories_batch(&state, &actor, &req.memories, None).await?
+        let batch_space = req.space_id;
+        memories::create_memories_batch(&state, &actor, &req.memories, batch_space, None).await?
     };
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -932,6 +1034,7 @@ pub async fn delete_memories_batch_handler(
     let req: DeleteMemoriesBatchRequest = parse_json(&body)?;
     let idem = idempotency_key(&headers)?;
     let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let space_filter = spaces::resolve_read_space(&state, &actor, req.space_id).await?;
     let out = if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
@@ -940,9 +1043,18 @@ pub async fn delete_memories_batch_handler(
             return Ok(replay_response(status, body));
         }
         let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::OK);
-        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, Some(meta)).await?
+        memories::delete_memories_batch(
+            &state,
+            &actor,
+            &req.ids,
+            &batch_id,
+            space_filter,
+            Some(meta),
+        )
+        .await?
     } else {
-        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, None).await?
+        memories::delete_memories_batch(&state, &actor, &req.ids, &batch_id, space_filter, None)
+            .await?
     };
     Ok((StatusCode::OK, Json(out)).into_response())
 }
@@ -964,9 +1076,12 @@ pub async fn create_documents_batch_handler(
             return Ok(replay_response(status, body));
         }
         let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
-        documents::create_documents_batch(&state, &actor, &req.documents, Some(meta)).await?
+        let batch_space = req.space_id;
+        documents::create_documents_batch(&state, &actor, &req.documents, batch_space, Some(meta))
+            .await?
     } else {
-        documents::create_documents_batch(&state, &actor, &req.documents, None).await?
+        let batch_space = req.space_id;
+        documents::create_documents_batch(&state, &actor, &req.documents, batch_space, None).await?
     };
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -990,10 +1105,27 @@ pub async fn add_document_versions_batch_handler(
             return Ok(replay_response(status, body));
         }
         let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::CREATED);
-        documents::add_document_versions_batch(&state, &actor, doc_id, &req.versions, Some(meta))
-            .await?
+        let space_filter = req.space_id;
+        documents::add_document_versions_batch(
+            &state,
+            &actor,
+            doc_id,
+            &req.versions,
+            space_filter,
+            Some(meta),
+        )
+        .await?
     } else {
-        documents::add_document_versions_batch(&state, &actor, doc_id, &req.versions, None).await?
+        let space_filter = req.space_id;
+        documents::add_document_versions_batch(
+            &state,
+            &actor,
+            doc_id,
+            &req.versions,
+            space_filter,
+            None,
+        )
+        .await?
     };
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
@@ -1008,6 +1140,7 @@ pub async fn delete_documents_batch_handler(
     let req: DeleteDocumentsBatchRequest = parse_json(&body)?;
     let idem = idempotency_key(&headers)?;
     let batch_id = idem.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+    let space_filter = spaces::resolve_read_space(&state, &actor, req.space_id).await?;
     let out = if let Some(key) = &idem {
         let hash = cursor::body_hash(&body);
         if let Some((status, body)) =
@@ -1016,9 +1149,18 @@ pub async fn delete_documents_batch_handler(
             return Ok(replay_response(status, body));
         }
         let meta = idem_meta(&actor.tenant_id, key, &hash, StatusCode::OK);
-        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, Some(meta)).await?
+        documents::delete_documents_batch(
+            &state,
+            &actor,
+            &req.ids,
+            &batch_id,
+            space_filter,
+            Some(meta),
+        )
+        .await?
     } else {
-        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, None).await?
+        documents::delete_documents_batch(&state, &actor, &req.ids, &batch_id, space_filter, None)
+            .await?
     };
     Ok((StatusCode::OK, Json(out)).into_response())
 }
@@ -1074,7 +1216,8 @@ pub async fn create_relation_handler(
             return Ok(replay_response(status, body));
         }
     }
-    let rows = relations::create_relations(&state, &actor, std::slice::from_ref(&req)).await?;
+    let rows =
+        relations::create_relations(&state, &actor, std::slice::from_ref(&req), None).await?;
     let row = rows
         .first()
         .ok_or_else(|| ApiError::Internal("relation create returned no row".into()))?;
@@ -1111,7 +1254,7 @@ pub async fn create_relations_batch_handler(
             return Ok(replay_response(status, body));
         }
     }
-    let rows = relations::create_relations(&state, &actor, &req.relations).await?;
+    let rows = relations::create_relations(&state, &actor, &req.relations, req.space_id).await?;
     let now = OffsetDateTime::now_utc();
     let items: Vec<Value> = rows
         .iter()
@@ -1147,6 +1290,7 @@ pub async fn list_relations_handler(
             "object_id",
             "predicate",
             "source",
+            "space_id",
             "as_of",
             "limit",
             "cursor",
@@ -1185,9 +1329,20 @@ pub async fn list_relations_handler(
             n
         }
     };
-    let offset = cursor::offset_from_cursor(
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    let cursor_binding = serde_json::to_string(&json!({
+        "subject_id": subject_id,
+        "object_id": object_id,
+        "predicate": predicate,
+        "source": source,
+        "space_id": space_id,
+    }))
+    .unwrap_or_default();
+    let offset = cursor::offset_from_cursor_bound(
         &state.config.cursor_hmac_secret,
         params.get("cursor").map(|s| s.as_str()),
+        &cursor_binding,
     )?;
     let (rows, has_more) = relations::list_relations(
         &state,
@@ -1197,6 +1352,7 @@ pub async fn list_relations_handler(
             object_id,
             predicate,
             source,
+            space_id,
             as_of,
             limit,
             offset,
@@ -1208,9 +1364,10 @@ pub async fn list_relations_handler(
         .map(|r| relations::relation_json(r, as_of))
         .collect();
     let next_cursor = if has_more {
-        Some(cursor::cursor_for_offset(
+        Some(cursor::cursor_for_offset_bound(
             &state.config.cursor_hmac_secret,
             offset + items.len(),
+            &cursor_binding,
         ))
     } else {
         None
@@ -1224,11 +1381,15 @@ pub async fn delete_relation_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Result<Response, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_MEMORIES_DELETE)?;
     let id = parse_uuid_param(&id, "relation id")?;
-    relations::delete_relations(&state, &actor, &[id]).await?;
+    let params = parse_query_params(&uri, &["space_id"])?;
+    let requested_space = optional_space_param(&params)?;
+    let space_filter = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    relations::delete_relations(&state, &actor, &[id], space_filter).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1249,7 +1410,8 @@ pub async fn batch_delete_relations_handler(
             return Ok(replay_response(status, body));
         }
     }
-    let deleted = relations::delete_relations(&state, &actor, &req.ids).await?;
+    let space_filter = spaces::resolve_read_space(&state, &actor, req.space_id).await?;
+    let deleted = relations::delete_relations(&state, &actor, &req.ids, space_filter).await?;
     let results: Vec<Value> = req
         .ids
         .iter()
@@ -1280,7 +1442,10 @@ pub async fn list_entities_handler(
 ) -> Result<Json<Value>, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_MEMORIES_READ)?;
-    let params = parse_query_params(&uri, &["q", "type", "limit", "cursor"])?;
+    let params = parse_query_params(
+        &uri,
+        &["q", "type", "space_id", "limit", "cursor", "semantic"],
+    )?;
     let q = params
         .get("q")
         .map(|s| s.trim().to_string())
@@ -1290,6 +1455,14 @@ pub async fn list_entities_handler(
             return Err(ApiError::validation("q is too long"));
         }
     }
+    let semantic = match params.get("semantic").map(|s| s.trim()) {
+        None | Some("") => false,
+        Some(v) => match v.to_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(ApiError::validation("semantic must be true or false")),
+        },
+    };
     let entity_type = params
         .get("type")
         .map(|s| s.trim().to_string())
@@ -1307,24 +1480,72 @@ pub async fn list_entities_handler(
             n
         }
     };
-    let offset = cursor::offset_from_cursor(
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    if semantic {
+        if params.contains_key("cursor") {
+            return Err(ApiError::validation(
+                "cursor is not supported for semantic search",
+            ));
+        }
+        let query = match &q {
+            Some(q) => q,
+            None => return Err(ApiError::validation("q is required for semantic search")),
+        };
+        let (hits, degraded) = relations::semantic_entities(
+            &state,
+            &actor.tenant_id,
+            &actor.user_id.to_string(),
+            query,
+            entity_type.as_deref(),
+            space_id,
+            limit,
+        )
+        .await?;
+        let items: Vec<Value> = hits
+            .into_iter()
+            .map(|h| {
+                let mut v = relations::entity_json(&h.entity);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("score".into(), json!(h.score));
+                }
+                v
+            })
+            .collect();
+        return Ok(Json(json!({
+            "entities": items,
+            "next_cursor": Value::Null,
+            "degraded": degraded,
+        })));
+    }
+    let cursor_binding = serde_json::to_string(&json!({
+        "q": q,
+        "type": entity_type,
+        "space_id": space_id,
+    }))
+    .unwrap_or_default();
+    let offset = cursor::offset_from_cursor_bound(
         &state.config.cursor_hmac_secret,
         params.get("cursor").map(|s| s.as_str()),
+        &cursor_binding,
     )?;
     let (rows, has_more) = relations::list_entities(
         &state,
         &actor.tenant_id,
+        &actor.user_id.to_string(),
         q.as_deref(),
         entity_type.as_deref(),
+        space_id,
         limit,
         offset,
     )
     .await?;
     let items: Vec<Value> = rows.iter().map(relations::entity_json).collect();
     let next_cursor = if has_more {
-        Some(cursor::cursor_for_offset(
+        Some(cursor::cursor_for_offset_bound(
             &state.config.cursor_hmac_secret,
             offset + items.len(),
+            &cursor_binding,
         ))
     } else {
         None
@@ -1341,7 +1562,9 @@ pub async fn get_entity_handler(
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_MEMORIES_READ)?;
     let id = parse_uuid_param(&id, "entity id")?;
-    let params = parse_query_params(&uri, &["as_of", "limit"])?;
+    let params = parse_query_params(&uri, &["as_of", "limit", "space_id"])?;
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
     let as_of = parse_time_field(params.get("as_of").map(|s| s.as_str()), "as_of")?
         .unwrap_or_else(OffsetDateTime::now_utc);
     let limit = match params.get("limit") {
@@ -1357,7 +1580,7 @@ pub async fn get_entity_handler(
             n
         }
     };
-    let out = relations::get_entity_detail(&state, &actor, id, as_of, limit).await?;
+    let out = relations::get_entity_detail(&state, &actor, id, as_of, limit, space_id).await?;
     Ok(Json(out))
 }
 
@@ -1403,6 +1626,7 @@ async fn create_document_response(
         actor,
         doc_id,
         &DetailOptions {
+            space_id: None,
             version: None,
             as_of: None,
             include: Vec::new(),
@@ -1471,6 +1695,7 @@ pub async fn add_document_version_handler(
         &actor,
         doc_id,
         &DetailOptions {
+            space_id: None,
             version: Some(ver.version),
             as_of: None,
             include: Vec::new(),
@@ -1500,7 +1725,7 @@ pub async fn list_documents_handler(
 ) -> Result<Json<Value>, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_DOCUMENTS_READ)?;
-    let params = parse_query_params(&uri, &["limit", "cursor", "include"])?;
+    let params = parse_query_params(&uri, &["limit", "cursor", "include", "space_id"])?;
     if let Some(inc) = params.get("include") {
         let _ = get_includes(Some(inc.as_str()), DOCUMENT_GET_INCLUDES)?;
     }
@@ -1517,17 +1742,29 @@ pub async fn list_documents_handler(
             n
         }
     };
-    let offset = cursor::offset_from_cursor(
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    let cursor_binding = serde_json::to_string(&json!({"space_id": space_id})).unwrap_or_default();
+    let offset = cursor::offset_from_cursor_bound(
         &state.config.cursor_hmac_secret,
         params.get("cursor").map(|s| s.as_str()),
+        &cursor_binding,
     )?;
-    let (docs, has_more) =
-        documents::list_documents(&state, &actor, &documents::ListDocsParams { limit, offset })
-            .await?;
+    let (docs, has_more) = documents::list_documents(
+        &state,
+        &actor,
+        &documents::ListDocsParams {
+            space_id,
+            limit,
+            offset,
+        },
+    )
+    .await?;
     let next_cursor = if has_more {
-        Some(cursor::cursor_for_offset(
+        Some(cursor::cursor_for_offset_bound(
             &state.config.cursor_hmac_secret,
             offset + docs.len(),
+            &cursor_binding,
         ))
     } else {
         None
@@ -1544,7 +1781,9 @@ pub async fn get_document_handler(
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_DOCUMENTS_READ)?;
     let doc_id = parse_uuid_param(&doc_id, "document id")?;
-    let params = parse_query_params(&uri, &["include", "version", "as_of"])?;
+    let params = parse_query_params(&uri, &["include", "version", "as_of", "space_id"])?;
+    let requested_space = optional_space_param(&params)?;
+    let space_id = spaces::resolve_read_space(&state, &actor, requested_space).await?;
     let (include, explicit) = match params.get("include") {
         None => (
             DOCUMENT_GET_INCLUDES
@@ -1577,6 +1816,7 @@ pub async fn get_document_handler(
         &actor,
         doc_id,
         &DetailOptions {
+            space_id,
             version,
             as_of,
             include,
@@ -1591,24 +1831,36 @@ pub async fn delete_document_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(doc_id): Path<String>,
+    uri: Uri,
 ) -> Result<Response, ApiError> {
     let actor = require_user(&state, &headers, false).await?;
     actor.require(auth::PERM_DOCUMENTS_DELETE)?;
     let doc_id = parse_uuid_param(&doc_id, "document id")?;
-    documents::delete_document(&state, &actor, doc_id).await?;
+    let params = parse_query_params(&uri, &["space_id"])?;
+    let requested_space = optional_space_param(&params)?;
+    let space_filter = spaces::resolve_read_space(&state, &actor, requested_space).await?;
+    documents::delete_document(&state, &actor, doc_id, space_filter).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ---------------- Background init for external stores ----------------
 
 async fn ensure_external_once(state: &AppState) -> (bool, bool) {
-    let q = match vectors::ensure_collection(state).await {
+    let memories = match vectors::ensure_collection(state).await {
         Ok(()) => true,
         Err(e) => {
-            tracing::warn!(error = %e, "qdrant collection init failed; will retry");
+            tracing::warn!(error = %e, "qdrant memories collection init failed; will retry");
             false
         }
     };
+    let entities = match vectors::ensure_entities_collection(state).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "qdrant entities collection init failed; will retry");
+            false
+        }
+    };
+    let q = memories && entities;
     let d = match graph::ensure_schema(state).await {
         Ok(()) => true,
         Err(e) => {
@@ -1935,9 +2187,18 @@ pub async fn mcp_list_memories(
             n
         }
     };
-    let offset = cursor::offset_from_cursor(
+    let requested_space = optional_space_param(params)?;
+    let space_id = spaces::resolve_read_space(state, actor, requested_space).await?;
+    let cursor_binding = serde_json::to_string(&json!({
+        "kinds": kinds,
+        "source": source,
+        "space_id": space_id,
+    }))
+    .unwrap_or_default();
+    let offset = cursor::offset_from_cursor_bound(
         &state.config.cursor_hmac_secret,
         params.get("cursor").map(|s| s.as_str()),
+        &cursor_binding,
     )?;
     let default_include = vec![
         "kind",
@@ -1960,6 +2221,7 @@ pub async fn mcp_list_memories(
         &ListMemoryParams {
             kinds: kinds.map(|v| v.into_iter().map(|k| k.to_lowercase()).collect()),
             source,
+            space_id,
             as_of,
             limit,
             offset,
@@ -1971,9 +2233,10 @@ pub async fn mcp_list_memories(
         items.push(memories::memory_detail_json(state, r, &include, as_of).await);
     }
     let next_cursor = if has_more {
-        Some(cursor::cursor_for_offset(
+        Some(cursor::cursor_for_offset_bound(
             &state.config.cursor_hmac_secret,
             offset + items.len(),
+            &cursor_binding,
         ))
     } else {
         None

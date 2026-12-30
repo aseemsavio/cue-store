@@ -11,8 +11,9 @@ Guidance for coding agents working in this repository.
   at compile time. Build with `npm --prefix web run build`. Design: `DESIGN.md`
   (dark Spotify-inspired tokens, pill buttons, uppercase labels, no images, no em dashes).
 - Storage: Postgres 16 (schema in `migrations/`, forward-only, idempotent), Qdrant v1.21.0
-  (`memories_v1`: dense 384 Cosine + sparse `bm25` + payload indexes, Query API RRF prefetch),
-  Dgraph v24.1.9 (entities + memory graph traversal), external TEI embedder
+  (`memories_v1`: dense 384 Cosine + sparse `bm25` + payload indexes, Query API RRF prefetch;
+  `entities_v1`: same shape for tenant-scoped entity cards), Dgraph v24.1.9 (entities + memory
+  graph traversal), external TEI embedder
   (`BAAI/bge-small-en-v1.5`, app-side BM25 hashing 2^18, k1 1.2, b 0.75).
 - Auth: OIDC only. Cookie session for web (EdDSA access cookie + rotating refresh family),
   Bearer for API/MCP, OAuth 2.1 bridge for MCP clients. No built-in passwords.

@@ -17,7 +17,7 @@ One query blends memories, graph relations, and document passages:
 
 ![Cue Store unified search](docs/screenshots/search.png)
 
-Temporal knowledge graph with focus mode, entity inspection, and lazy traversal:
+Temporal knowledge graph in the Global view across spaces, with entity inspection, focus mode, and lazy traversal:
 
 ![Cue Store knowledge graph](docs/screenshots/graph.png)
 
@@ -27,8 +27,11 @@ Storage dashboard with counts for memories, graph, entities, vectors, documents,
 
 ## Features
 
-- **MCP with OAuth 2.1**: Streamable HTTP at `/mcp`; 16 tools for memories, documents,
-  graph relations, and batch writes. Built-in browser OAuth flow with dynamic client
+- **Spaces**: per-user spaces for memories, relations, and documents with an immutable
+  Default space and a Global view across all spaces. Full CRUD in the web space selector,
+  REST, and MCP; deleting a space cascades and cleans all stores.
+- **MCP with OAuth 2.1**: Streamable HTTP at `/mcp`; 20 tools for memories, documents,
+  graph relations, spaces, and batch writes. Built-in browser OAuth flow with dynamic client
   registration, PKCE S256, consent, EdDSA tokens, and rotating refresh tokens.
 - **REST API with API keys**: `/v1/*` for tools and services. Scoped `csk_...` keys are
   non-admin, revocable, and expiring. OIDC bearer tokens work directly too.
@@ -41,7 +44,8 @@ Storage dashboard with counts for memories, graph, entities, vectors, documents,
   fallback, validity filtering, tenant and user isolation, token budgets, and HMAC-signed
   pagination cursors.
 - **Knowledge graph**: subject-predicate-object relations with temporal validity and
-  implicit entity resolution, exposed by API, MCP, traversal, and interactive canvas.
+  implicit entity resolution, vector-indexed entity cards for semantic entity search
+  and graph entry, exposed by API, MCP, traversal, and interactive canvas.
 - **Cloud-ready**: one static Rust binary with an embedded React UI. Stateless replicas,
   Postgres + Qdrant + Dgraph, external TEI embedder, Prometheus metrics, OpenTelemetry,
   no Redis, no ORM.
@@ -106,10 +110,11 @@ be pre-registered with:
 cue-store oauth-client add --name ... --redirect-uri ...
 ```
 
-Tools (16): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
+Tools (20): `remember`, `query`, `get_memory`, `list_memories`, `forget_memory`,
 `create_document`, `add_document_version`, `get_document`, `delete_document`,
 `remember_relations`, `query_graph`, `forget_relations`, `remember_memories`,
-`forget_memories`, `create_documents`, `add_document_versions`.
+`forget_memories`, `create_documents`, `add_document_versions`, `create_space`,
+`list_spaces`, `update_space`, `delete_space`.
 
 ## Use the API
 
@@ -156,7 +161,7 @@ Core variables:
 | `PUBLIC_ORIGIN` | `http://localhost:3000` | Canonical origin; HTTPS enables production guards, HSTS, secure cookies |
 | `APP_ENV` | `development` | `production` enables strict startup checks |
 | `DISABLE_AUTH` | `false` | Local smoke bypass only; refused in production |
-| `QDRANT_URL` / `QDRANT_COLLECTION` | `http://localhost:6333` / `memories_v1` | Qdrant endpoint and collection |
+| `QDRANT_URL` / `QDRANT_COLLECTION` / `QDRANT_ENTITIES_COLLECTION` | `http://localhost:6333` / `memories_v1` / `entities_v1` | Qdrant endpoint and collections |
 | `DGRAPH_URL` | `http://localhost:8080` | Dgraph HTTP endpoint |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `http://localhost:8081` / `BAAI/bge-small-en-v1.5` / `384` | TEI embedder |
 | `EMBEDDING_MOCK` | `false` | Deterministic local embeddings without TEI |

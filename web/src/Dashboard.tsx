@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Boxes, Database, FileText, GitBranch, Layers, Waypoints } from 'lucide-react'
 import { ApiError, api, type StorageStats } from './api'
+import { useSpaces } from './space'
 
 const KINDS: Array<{ key: keyof StorageStats['kinds']; label: string }> = [
   { key: 'fact', label: 'Facts' },
@@ -18,6 +19,7 @@ function value(n: number | undefined, loading: boolean): string {
 }
 
 export function Dashboard() {
+  const { spaceParam } = useSpaces()
   const [stats, setStats] = useState<StorageStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -26,13 +28,13 @@ export function Dashboard() {
     setLoading(true)
     setError('')
     try {
-      setStats(await api.stats())
+      setStats(await api.stats(spaceParam))
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Could not load stats')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [spaceParam])
 
   useEffect(() => {
     load()

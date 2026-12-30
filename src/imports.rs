@@ -15,6 +15,7 @@ use crate::ids::{new_id, rfc3339};
 use crate::memories;
 use crate::models::{CreateDocumentRequest, CreateImportRequest, CreateMemoryRequest};
 use crate::outbox;
+use crate::spaces;
 
 pub const MAX_IMPORT_ITEMS: usize = 5000;
 pub const IMPORT_CLAIM_BATCH: i64 = 64;
@@ -47,6 +48,25 @@ pub async fn enqueue(
     idem: Option<IdempotencyMeta<'_>>,
 ) -> Result<Value, ApiError> {
     let kind = req.kind.trim().to_lowercase();
+    if let Some(space_id) = req.space_id {
+        spaces::validate_space(state, actor, space_id).await?;
+    }
+    let inject_space = |items: Vec<Value>| -> Vec<Value> {
+        let Some(space_id) = req.space_id else {
+            return items;
+        };
+        items
+            .into_iter()
+            .map(|mut v| {
+                if let Some(obj) = v.as_object_mut() {
+                    if obj.get("space_id").map(|x| x.is_null()).unwrap_or(true) {
+                        obj.insert("space_id".into(), json!(space_id));
+                    }
+                }
+                v
+            })
+            .collect()
+    };
     let payloads: Vec<Value> = match kind.as_str() {
         "memories" => {
             actor.require(auth::PERM_MEMORIES_WRITE)?;
@@ -55,7 +75,8 @@ pub async fn enqueue(
                     "kind=memories requires a memories array and no documents",
                 ));
             }
-            req.memories
+            let items = req
+                .memories
                 .as_ref()
                 .map(|items| {
                     items
@@ -65,7 +86,8 @@ pub async fn enqueue(
                 })
                 .transpose()
                 .map_err(|e| ApiError::validation(format!("invalid import item: {e}")))?
-                .unwrap_or_default()
+                .unwrap_or_default();
+            inject_space(items)
         }
         "documents" => {
             actor.require(auth::PERM_DOCUMENTS_WRITE)?;
@@ -74,7 +96,8 @@ pub async fn enqueue(
                     "kind=documents requires a documents array and no memories",
                 ));
             }
-            req.documents
+            let items = req
+                .documents
                 .as_ref()
                 .map(|items| {
                     items
@@ -84,7 +107,8 @@ pub async fn enqueue(
                 })
                 .transpose()
                 .map_err(|e| ApiError::validation(format!("invalid import item: {e}")))?
-                .unwrap_or_default()
+                .unwrap_or_default();
+            inject_space(items)
         }
         other => {
             return Err(ApiError::validation(format!(
@@ -246,7 +270,8 @@ async fn process_memory_item(
 ) -> Result<(), ApiError> {
     let req: CreateMemoryRequest = serde_json::from_value(item.payload.clone())
         .map_err(|e| ApiError::validation(format!("invalid import memory payload: {e}")))?;
-    let prepared = memories::prepare_memories(state, actor, std::slice::from_ref(&req)).await?;
+    let prepared =
+        memories::prepare_memories(state, actor, std::slice::from_ref(&req), None).await?;
     let now = OffsetDateTime::now_utc();
     let rows_preview: Vec<memories::MemoryRow> = prepared
         .iter()
@@ -290,7 +315,7 @@ async fn process_document_item(
     let req: CreateDocumentRequest = serde_json::from_value(item.payload.clone())
         .map_err(|e| ApiError::validation(format!("invalid import document payload: {e}")))?;
     let now = OffsetDateTime::now_utc();
-    let prepared = documents::prepare_document_create(state, actor, &req, now)?;
+    let prepared = documents::prepare_document_create(state, actor, &req, None, now).await?;
     let texts: Vec<String> = prepared.chunks.iter().map(|c| c.text.clone()).collect();
     documents::ensure_embedding_available(state, &texts).await?;
     let response = documents::prepared_document_detail(&prepared, now);

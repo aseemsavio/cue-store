@@ -38,6 +38,23 @@ pub async fn enqueue_qdrant_filter(pool: &PgPool, tenant_id: &str, filter: Value
     .await;
 }
 
+pub async fn enqueue_qdrant_entity_points(
+    pool: &PgPool,
+    tenant_id: &str,
+    entity_ids: &[uuid::Uuid],
+) {
+    if entity_ids.is_empty() {
+        return;
+    }
+    enqueue(
+        pool,
+        tenant_id,
+        "qdrant_entities",
+        serde_json::json!({"point_ids": entity_ids.iter().map(|u| u.to_string()).collect::<Vec<_>>()}),
+    )
+    .await;
+}
+
 pub async fn enqueue_dgraph_memory(pool: &PgPool, tenant_id: &str, memory_id: uuid::Uuid) {
     enqueue(
         pool,

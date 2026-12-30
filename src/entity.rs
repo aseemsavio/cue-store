@@ -1,4 +1,6 @@
+use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -161,9 +163,11 @@ pub async fn resolve_entity(
         return Ok(None);
     }
 
-    // 3) create (idempotent race handling)
+    // 3) create (idempotent race handling); enqueue vector indexing in the
+    // same transaction so a newly created entity is never missing a job.
     let id = new_id();
     let display = raw_trim.to_string();
+    let mut tx = pool.begin().await?;
     let row: EntityRow = sqlx::query_as(
         r#"
         INSERT INTO entities (id, tenant_id, type, canonical_name, display_name, aliases)
@@ -178,8 +182,17 @@ pub async fn resolve_entity(
     .bind(&canonical)
     .bind(&display)
     .bind(&ns)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    crate::outbox::enqueue_tx(
+        &mut tx,
+        tenant_id,
+        "qdrant",
+        "entities.upsert",
+        json!({"entity_ids": [row.id.to_string()]}),
+    )
+    .await?;
+    tx.commit().await?;
     Ok(Some(ResolvedEntity {
         id: row.id,
         display_name: row.display_name,
@@ -197,6 +210,49 @@ pub fn derive_triple_text(subject: &str, predicate: &str, object: &str) -> Strin
         .join(" ")
 }
 
+/// Entity card text embedded into the entities collection: display name,
+/// unique aliases, and the entity type when it is not the generic `entity`.
+pub fn derive_entity_text(display_name: &str, aliases: &[String], entity_type: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |raw: &str| {
+        let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        if seen.insert(cleaned.to_lowercase()) {
+            out.push(cleaned);
+        }
+    };
+    add(display_name);
+    for alias in aliases {
+        add(alias);
+    }
+    let ty = entity_type.trim();
+    if !ty.is_empty() && !ty.eq_ignore_ascii_case("entity") {
+        add(&ty.replace('_', " "));
+    }
+    out.join(" ")
+}
+
+/// Qdrant payload stored for an entity point.
+pub fn entity_payload(
+    tenant_id: &str,
+    id: Uuid,
+    entity_type: &str,
+    canonical_name: &str,
+    display_name: &str,
+) -> Value {
+    json!({
+        "kind": "entity",
+        "tenant_id": tenant_id,
+        "entity_id": id.to_string(),
+        "entity_type": entity_type,
+        "canonical_name": canonical_name,
+        "name": display_name
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +263,35 @@ mod tests {
             derive_triple_text(" Alice ", "WORKS_AT", " Acme Corp "),
             "Alice works at Acme Corp"
         );
+    }
+
+    #[test]
+    fn entity_text_dedupes_aliases_and_skips_generic_type() {
+        let aliases = vec![
+            "Alice".into(),
+            "   ".into(),
+            "alice smith".into(),
+            "A  Smith".into(),
+        ];
+        assert_eq!(
+            derive_entity_text(" Alice ", &aliases, "entity"),
+            "Alice alice smith A Smith"
+        );
+        assert_eq!(
+            derive_entity_text("Acme", &[], "organization"),
+            "Acme organization"
+        );
+        assert_eq!(derive_entity_text("", &[], "entity"), "");
+    }
+
+    #[test]
+    fn entity_payload_carries_scope_and_card_fields() {
+        let id = Uuid::from_u128(7);
+        let p = entity_payload("tenant-a", id, "entity", "alice", "Alice");
+        assert_eq!(p["kind"], "entity");
+        assert_eq!(p["tenant_id"], "tenant-a");
+        assert_eq!(p["entity_id"], id.to_string());
+        assert_eq!(p["entity_type"], "entity");
+        assert_eq!(p["name"], "Alice");
     }
 }

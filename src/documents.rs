@@ -14,13 +14,14 @@ use crate::ids::{new_id, rfc3339};
 use crate::models::{AddVersionRequest, CreateDocumentRequest, DOCUMENT_GET_INCLUDES};
 use crate::normalize::{chunk_markdown, ParsedChunk};
 use crate::outbox;
+use crate::spaces;
 use crate::vectors::{self, PointInput, FAR_FUTURE_TS};
 
 pub const MAX_DOCUMENT_BATCH: usize = 25;
 pub const MAX_VERSION_BATCH: usize = 25;
 pub const MAX_BATCH_CHUNKS: usize = 500;
 
-pub const DOC_COLS: &str = "id, tenant_id, user_id, current_version, created_at";
+pub const DOC_COLS: &str = "id, tenant_id, user_id, space_id, current_version, created_at";
 pub const VERSION_COLS: &str = "id, doc_id, tenant_id, user_id, version, title, mime, content, sha256, valid_from, valid_to, created_at";
 pub const CHUNK_COLS: &str = "id, doc_version_id, tenant_id, chunk_no, section, text, sha256";
 
@@ -30,6 +31,7 @@ pub struct DocumentRow {
     pub id: Uuid,
     pub tenant_id: String,
     pub user_id: String,
+    pub space_id: Uuid,
     pub current_version: i32,
     pub created_at: OffsetDateTime,
 }
@@ -216,9 +218,11 @@ fn build_doc_input(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chunk_payload(
     tenant_id: &str,
     user_id: &str,
+    space_id: Uuid,
     doc_id: Uuid,
     version_id: Uuid,
     chunk: &ChunkRow,
@@ -228,6 +232,7 @@ fn chunk_payload(
     json!({
         "tenant_id": tenant_id,
         "user_id": user_id,
+        "space_id": space_id.to_string(),
         "kind": "chunk",
         "doc_id": doc_id.to_string(),
         "doc_version_id": version_id.to_string(),
@@ -251,6 +256,7 @@ pub async fn create_document(
     let title = validate_title(&req.title)?;
     let mime = validate_mime(req.mime.as_deref())?;
     let input = build_doc_input(req.content.as_deref(), req.chunks.as_deref(), state)?;
+    let space_id = spaces::resolve_write_space(state, actor, req.space_id).await?;
     let valid_from = match req
         .valid_from
         .as_deref()
@@ -287,6 +293,7 @@ pub async fn create_document(
         id: doc_id,
         tenant_id: actor.tenant_id.clone(),
         user_id: actor.user_id.to_string(),
+        space_id,
         current_version: 1,
         created_at: now,
     };
@@ -320,11 +327,12 @@ pub async fn create_document(
     {
         let mut tx = state.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO documents (id, tenant_id, user_id, current_version) VALUES ($1,$2,$3,$4)",
+            "INSERT INTO documents (id, tenant_id, user_id, space_id, current_version) VALUES ($1,$2,$3,$4,$5)",
         )
         .bind(doc_id)
         .bind(&actor.tenant_id)
         .bind(actor.user_id.to_string())
+        .bind(space_id)
         .bind(1)
         .execute(&mut *tx)
         .await?;
@@ -370,6 +378,7 @@ pub async fn create_document(
             payload: chunk_payload(
                 &actor.tenant_id,
                 &actor.user_id.to_string(),
+                space_id,
                 doc_id,
                 version_id,
                 c,
@@ -398,7 +407,7 @@ pub async fn create_document(
         &actor.actor_email,
         "document.create",
         Some(&doc_id.to_string()),
-        json!({"user_id": actor.user_id, "version": 1, "chunks": chunk_rows.len()}),
+        json!({"user_id": actor.user_id, "space_id": space_id, "version": 1, "chunks": chunk_rows.len()}),
     )
     .await;
     Ok((doc, version))
@@ -451,6 +460,14 @@ pub async fn add_document_version(
     .fetch_optional(&state.pool)
     .await?;
     let doc = doc.ok_or_else(|| ApiError::not_found("document not found"))?;
+    if let Some(req_space) = req.space_id {
+        spaces::validate_space(state, actor, req_space).await?;
+        if req_space != doc.space_id {
+            return Err(ApiError::Conflict(
+                "document belongs to another space".into(),
+            ));
+        }
+    }
     let old_version: Option<VersionRow> = sqlx::query_as(safe_sql(format!(
         "SELECT {VERSION_COLS} FROM document_versions WHERE doc_id=$1 AND version=$2 AND tenant_id=$3"
     )))
@@ -646,6 +663,7 @@ pub async fn add_document_version(
             payload: chunk_payload(
                 &actor.tenant_id,
                 &actor.user_id.to_string(),
+                doc.space_id,
                 doc_id,
                 new_version_id,
                 c,
@@ -743,15 +761,17 @@ pub struct PreparedDocCreate {
     pub chunks: Vec<ChunkRow>,
 }
 
-pub fn prepare_document_create(
+pub async fn prepare_document_create(
     state: &AppState,
     actor: &AuthUser,
     req: &CreateDocumentRequest,
+    fallback_space: Option<Uuid>,
     now: OffsetDateTime,
 ) -> Result<PreparedDocCreate, ApiError> {
     let title = validate_title(&req.title)?;
     let mime = validate_mime(req.mime.as_deref())?;
     let input = build_doc_input(req.content.as_deref(), req.chunks.as_deref(), state)?;
+    let space_id = spaces::resolve_item_space(state, actor, req.space_id, fallback_space).await?;
     let valid_from = parse_valid_from(req.valid_from.as_deref())?.unwrap_or(now);
     let doc_id = new_id();
     let version_id = new_id();
@@ -759,6 +779,7 @@ pub fn prepare_document_create(
         id: doc_id,
         tenant_id: actor.tenant_id.clone(),
         user_id: actor.user_id.to_string(),
+        space_id,
         current_version: 1,
         created_at: now,
     };
@@ -835,6 +856,7 @@ fn document_detail_json(
         version.valid_from <= as_of && version.valid_to.map(|t| as_of < t).unwrap_or(true);
     json!({
         "id": doc.id,
+        "space_id": doc.space_id,
         "title": version.title,
         "mime": version.mime,
         "current_version": doc.current_version,
@@ -868,11 +890,12 @@ pub async fn insert_prepared_documents_tx(
 ) -> Result<(), ApiError> {
     for p in prepared {
         sqlx::query(
-            "INSERT INTO documents (id, tenant_id, user_id, current_version, created_at) VALUES ($1,$2,$3,$4,$5)",
+            "INSERT INTO documents (id, tenant_id, user_id, space_id, current_version, created_at) VALUES ($1,$2,$3,$4,$5,$6)",
         )
         .bind(p.doc.id)
         .bind(&p.doc.tenant_id)
         .bind(&p.doc.user_id)
+        .bind(p.doc.space_id)
         .bind(p.doc.current_version)
         .bind(p.doc.created_at)
         .execute(&mut **tx)
@@ -933,6 +956,7 @@ pub async fn create_documents_batch(
     state: &AppState,
     actor: &AuthUser,
     reqs: &[CreateDocumentRequest],
+    batch_space: Option<Uuid>,
     idem: Option<IdempotencyMeta<'_>>,
 ) -> Result<Value, ApiError> {
     if reqs.is_empty() {
@@ -947,7 +971,7 @@ pub async fn create_documents_batch(
     let mut prepared = Vec::with_capacity(reqs.len());
     let mut texts = Vec::new();
     for req in reqs {
-        let p = prepare_document_create(state, actor, req, now)?;
+        let p = prepare_document_create(state, actor, req, batch_space, now).await?;
         texts.extend(p.chunks.iter().map(|c| c.text.clone()));
         prepared.push(p);
     }
@@ -995,6 +1019,7 @@ pub async fn add_document_versions_batch(
     actor: &AuthUser,
     doc_id: Uuid,
     reqs: &[AddVersionRequest],
+    space_filter: Option<Uuid>,
     idem: Option<IdempotencyMeta<'_>>,
 ) -> Result<Value, ApiError> {
     if reqs.is_empty() {
@@ -1005,12 +1030,21 @@ pub async fn add_document_versions_batch(
             "versions must not exceed {MAX_VERSION_BATCH} items"
         )));
     }
+    let space_filter = match space_filter {
+        Some(id) => Some(
+            spaces::resolve_read_space(state, actor, Some(id))
+                .await?
+                .unwrap_or(id),
+        ),
+        None => None,
+    };
     let doc: Option<DocumentRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {DOC_COLS} FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3"
+        "SELECT {DOC_COLS} FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4)"
     )))
     .bind(doc_id)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .fetch_optional(&state.pool)
     .await?;
     let doc = doc.ok_or_else(|| ApiError::not_found("document not found"))?;
@@ -1032,6 +1066,14 @@ pub async fn add_document_versions_batch(
     let mut all_texts: Vec<String> = Vec::new();
     let mut prev = current.clone();
     for req in reqs {
+        if let Some(req_space) = req.space_id {
+            spaces::validate_space(state, actor, req_space).await?;
+            if req_space != doc.space_id {
+                return Err(ApiError::Conflict(
+                    "document belongs to another space".into(),
+                ));
+            }
+        }
         let input = build_doc_input(req.content.as_deref(), req.chunks.as_deref(), state)?;
         let new_from =
             parse_valid_from(req.valid_from.as_deref())?.unwrap_or_else(OffsetDateTime::now_utc);
@@ -1209,6 +1251,7 @@ pub async fn delete_documents_batch(
     actor: &AuthUser,
     ids: &[Uuid],
     batch_id: &str,
+    space_filter: Option<Uuid>,
     idem: Option<IdempotencyMeta<'_>>,
 ) -> Result<Value, ApiError> {
     if ids.is_empty() {
@@ -1226,11 +1269,12 @@ pub async fn delete_documents_batch(
         }
     }
     let found: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM documents WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3",
+        "SELECT id FROM documents WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4)",
     )
     .bind(ids)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(space_filter)
     .fetch_all(&state.pool)
     .await?;
     if found.len() != ids.len() {
@@ -1254,10 +1298,11 @@ pub async fn delete_documents_batch(
     let filter = json!({"must": [{"key": "doc_id", "match": {"any": ids.iter().map(|u| u.to_string()).collect::<Vec<_>>()}}]});
     let mut tx = state.pool.begin().await?;
     let res =
-        sqlx::query("DELETE FROM documents WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3")
+        sqlx::query("DELETE FROM documents WHERE id = ANY($1) AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4)")
             .bind(ids)
             .bind(&actor.tenant_id)
             .bind(actor.user_id.to_string())
+            .bind(space_filter)
             .execute(&mut *tx)
             .await?;
     if res.rows_affected() != ids.len() as u64 {
@@ -1308,6 +1353,15 @@ pub async fn reindex_version_chunks(
     let Some(version) = version else {
         return Ok(());
     };
+    let space_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT space_id FROM documents WHERE id=$1 AND tenant_id=$2")
+            .bind(version.doc_id)
+            .bind(tenant_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some(space_id) = space_id else {
+        return Ok(());
+    };
     let chunks: Vec<ChunkRow> = sqlx::query_as(safe_sql(format!(
         "SELECT {CHUNK_COLS} FROM chunks WHERE doc_version_id=$1 AND tenant_id=$2 ORDER BY chunk_no ASC"
     )))
@@ -1344,6 +1398,7 @@ pub async fn reindex_version_chunks(
             payload: chunk_payload(
                 tenant_id,
                 &version.user_id,
+                space_id,
                 version.doc_id,
                 version.id,
                 c,
@@ -1356,6 +1411,7 @@ pub async fn reindex_version_chunks(
 }
 
 pub struct ListDocsParams {
+    pub space_id: Option<Uuid>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -1368,6 +1424,7 @@ pub async fn list_documents(
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,
+        space_id: Uuid,
         title: String,
         mime: String,
         current_version: i32,
@@ -1378,11 +1435,12 @@ pub async fn list_documents(
     }
     let rows: Vec<Row> = sqlx::query_as(
         r#"
-        SELECT d.id, v.title, v.mime, d.current_version, d.created_at,
+        SELECT d.id, d.space_id, v.title, v.mime, d.current_version, d.created_at,
                v.valid_from, v.valid_to, v.created_at AS updated_at
         FROM documents d
         JOIN document_versions v ON v.doc_id = d.id AND v.version = d.current_version
         WHERE d.tenant_id=$1 AND d.user_id=$2
+          AND ($5::uuid IS NULL OR d.space_id=$5)
         ORDER BY d.created_at DESC, d.id DESC
         LIMIT $3 OFFSET $4
         "#,
@@ -1391,6 +1449,7 @@ pub async fn list_documents(
     .bind(actor.user_id.to_string())
     .bind((p.limit + 1) as i64)
     .bind(p.offset as i64)
+    .bind(p.space_id)
     .fetch_all(&state.pool)
     .await?;
     let has_more = rows.len() > p.limit;
@@ -1398,6 +1457,7 @@ pub async fn list_documents(
     for r in rows.into_iter().take(p.limit) {
         out.push(json!({
             "id": r.id,
+            "space_id": r.space_id,
             "title": r.title,
             "mime": r.mime,
             "current_version": r.current_version,
@@ -1453,6 +1513,7 @@ async fn load_version(
 }
 
 pub struct DetailOptions {
+    pub space_id: Option<Uuid>,
     pub version: Option<i32>,
     pub as_of: Option<OffsetDateTime>,
     pub include: Vec<String>,
@@ -1466,11 +1527,12 @@ pub async fn document_detail(
     opts: &DetailOptions,
 ) -> Result<Value, ApiError> {
     let doc: Option<DocumentRow> = sqlx::query_as(safe_sql(format!(
-        "SELECT {DOC_COLS} FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3"
+        "SELECT {DOC_COLS} FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4)"
     )))
     .bind(doc_id)
     .bind(&actor.tenant_id)
     .bind(actor.user_id.to_string())
+    .bind(opts.space_id)
     .fetch_optional(&state.pool)
     .await?;
     let doc = doc.ok_or_else(|| ApiError::not_found("document not found"))?;
@@ -1479,6 +1541,9 @@ pub async fn document_detail(
     let as_of = opts.as_of.unwrap_or_else(OffsetDateTime::now_utc);
     let mut obj = serde_json::Map::new();
     obj.insert("id".into(), json!(doc.id));
+    if inc("space_id") {
+        obj.insert("space_id".into(), json!(doc.space_id));
+    }
     if inc("title") {
         obj.insert("title".into(), json!(version.title));
     }
@@ -1570,22 +1635,25 @@ pub async fn delete_document(
     state: &AppState,
     actor: &AuthUser,
     doc_id: Uuid,
+    space_filter: Option<Uuid>,
 ) -> Result<(), ApiError> {
     let doc: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
+        sqlx::query_as("SELECT id FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4)")
             .bind(doc_id)
             .bind(&actor.tenant_id)
             .bind(actor.user_id.to_string())
+            .bind(space_filter)
             .fetch_optional(&state.pool)
             .await?;
     if doc.is_none() {
         return Err(ApiError::not_found("document not found"));
     }
     vectors::delete_by_filter(state, qdrant_doc_filter(doc_id)).await?;
-    let res = sqlx::query("DELETE FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
+    let res = sqlx::query("DELETE FROM documents WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND ($4::uuid IS NULL OR space_id=$4)")
         .bind(doc_id)
         .bind(&actor.tenant_id)
         .bind(actor.user_id.to_string())
+        .bind(space_filter)
         .execute(&state.pool)
         .await;
     if res.is_err() {

@@ -29,6 +29,7 @@ import {
   type QueryResponse,
   type Whoami,
 } from './api'
+import { useSpaces } from './space'
 
 const PAGE_SIZE = 10
 
@@ -113,7 +114,7 @@ type GraphBundle = {
   entities: GraphEntity[]
 }
 
-async function loadGraph(q: string): Promise<GraphBundle> {
+async function loadGraph(q: string, spaceId?: string): Promise<GraphBundle> {
   const tokens = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
   const matches = (r: GraphRelation): boolean => {
     if (tokens.length === 0) return true
@@ -121,12 +122,13 @@ async function loadGraph(q: string): Promise<GraphBundle> {
     return tokens.every((t) => hay.includes(t))
   }
 
-  const [relRes, entRes] = await Promise.allSettled([
-    api.graphRelations({ limit: 60 }),
-    api.graphEntities({ limit: 6, q }),
+  const [relRes, lexRes, semRes] = await Promise.allSettled([
+    api.graphRelations({ limit: 60, space_id: spaceId }),
+    api.graphEntities({ limit: 6, q, space_id: spaceId }),
+    api.graphEntities({ limit: 6, q, space_id: spaceId, semantic: 'true' }),
   ])
-  if (relRes.status === 'rejected' && entRes.status === 'rejected') {
-    throw relRes.reason
+  if (lexRes.status === 'rejected' && semRes.status === 'rejected') {
+    throw lexRes.reason
   }
 
   const byId = new Map<string, GraphRelation>()
@@ -136,15 +138,36 @@ async function loadGraph(q: string): Promise<GraphBundle> {
     }
   }
 
-  const entities = entRes.status === 'fulfilled' ? entRes.value.entities.slice(0, 6) : []
+  const lexicalIds = new Set<string>()
+  if (lexRes.status === 'fulfilled') {
+    for (const e of lexRes.value.entities) lexicalIds.add(e.id)
+  }
+  const semanticIds = new Set<string>()
+  if (semRes.status === 'fulfilled') {
+    for (const e of semRes.value.entities) semanticIds.add(e.id)
+  }
+  const entities: GraphEntity[] = []
+  const seen = new Set<string>()
+  for (const result of [lexRes, semRes]) {
+    if (result.status !== 'fulfilled') continue
+    for (const entity of result.value.entities) {
+      if (seen.has(entity.id)) continue
+      seen.add(entity.id)
+      entities.push(entity)
+    }
+  }
+  entities.splice(6)
   if (entities.length > 0) {
     const details = await Promise.allSettled(
-      entities.slice(0, 4).map((e) => api.graphEntity(e.id, { limit: 20 })),
+      entities
+        .slice(0, 4)
+        .map((e) => api.graphEntity(e.id, { limit: 20, space_id: spaceId })),
     )
     for (const d of details) {
       if (d.status === 'fulfilled') {
+        const semanticOnly = semanticIds.has(d.value.id) && !lexicalIds.has(d.value.id)
         for (const r of d.value.relations) {
-          if (matches(r)) byId.set(r.id, r)
+          if (semanticOnly || matches(r)) byId.set(r.id, r)
         }
       }
     }
@@ -165,6 +188,7 @@ function pageFromParam(raw: string | null): number {
 }
 
 export function Search({ user }: { user: Whoami }) {
+  const { spaceParam, selectedSpace } = useSpaces()
   const [searchParams, setSearchParams] = useSearchParams()
   const location = useLocation()
   const qParam = (searchParams.get('q') || '').trim()
@@ -178,8 +202,13 @@ export function Search({ user }: { user: Whoami }) {
   const [graphError, setGraphError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
   const searchRef = useRef<HTMLInputElement>(null)
-  const cursorsRef = useRef<{ q: string; pageCursors: Map<number, string | undefined> }>({
+  const cursorsRef = useRef<{
+    q: string
+    space: string | undefined
+    pageCursors: Map<number, string | undefined>
+  }>({
     q: '',
+    space: undefined,
     pageCursors: new Map([[0, undefined]]),
   })
 
@@ -231,7 +260,11 @@ export function Search({ user }: { user: Whoami }) {
 
   useEffect(() => {
     if (!canReadMemories || !qParam) {
-      cursorsRef.current = { q: '', pageCursors: new Map([[0, undefined]]) }
+      cursorsRef.current = {
+        q: '',
+        space: spaceParam,
+        pageCursors: new Map([[0, undefined]]),
+      }
       setLoading(false)
       setQuery(null)
       setRelations([])
@@ -244,8 +277,12 @@ export function Search({ user }: { user: Whoami }) {
     setLoading(true)
     setError('')
 
-    if (cursorsRef.current.q !== qParam) {
-      cursorsRef.current = { q: qParam, pageCursors: new Map([[0, undefined]]) }
+    if (cursorsRef.current.q !== qParam || cursorsRef.current.space !== spaceParam) {
+      cursorsRef.current = {
+        q: qParam,
+        space: spaceParam,
+        pageCursors: new Map([[0, undefined]]),
+      }
       setQuery(null)
       setRelations([])
       setEntities([])
@@ -262,10 +299,11 @@ export function Search({ user }: { user: Whoami }) {
       limit: PAGE_SIZE,
       token_budget: 100000,
       cursor,
+      space_id: spaceParam,
     })
     const graphPromise =
       pageIndex === 0
-        ? loadGraph(qParam).then(
+        ? loadGraph(qParam, spaceParam).then(
             (value) => ({ ok: true as const, value }),
             (reason: unknown) => ({ ok: false as const, reason }),
           )
@@ -324,7 +362,15 @@ export function Search({ user }: { user: Whoami }) {
     }
     // locate and queryBody are recreated each render; effect keys track inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [qParam, pageIndex, canReadMemories, canReadDocs, reloadKey, setSearchParams])
+  }, [
+    qParam,
+    pageIndex,
+    canReadMemories,
+    canReadDocs,
+    reloadKey,
+    setSearchParams,
+    spaceParam,
+  ])
 
   const submitSearch = (e: FormEvent) => {
     e.preventDefault()
@@ -381,7 +427,13 @@ export function Search({ user }: { user: Whoami }) {
             type="search"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder={active ? 'Search' : 'Search your memories'}
+            placeholder={
+              active
+                ? 'Search'
+                : selectedSpace
+                  ? `Search in ${selectedSpace.name}`
+                  : 'Search all spaces'
+            }
             aria-label="Search memories, relations and documents"
             autoComplete="off"
             spellCheck={false}

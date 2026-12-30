@@ -11,6 +11,7 @@ use crate::ids::{parse_rfc3339, rfc3339};
 pub const DGRAPH_SCHEMA: &str = r#"
 tenant_id: string @index(exact) @upsert .
 user_id: string @index(exact) .
+space_id: string @index(exact) .
 entity_id: string @index(exact) @upsert .
 memory_id: string @index(exact) @upsert .
 name: string @index(exact, trigram) .
@@ -116,6 +117,7 @@ pub async fn upsert_entity(
 pub struct MemoryGraphInput<'a> {
     pub tenant_id: &'a str,
     pub user_id: &'a str,
+    pub space_id: Uuid,
     pub memory_id: Uuid,
     pub kind: &'a str,
     pub predicate: &'a str,
@@ -165,6 +167,7 @@ pub async fn upsert_memory(state: &AppState, input: &MemoryGraphInput<'_>) -> Re
         "uid": "uid(m)",
         "tenant_id": input.tenant_id,
         "user_id": input.user_id,
+        "space_id": input.space_id.to_string(),
         "memory_id": input.memory_id.to_string(),
         "kind": "memory",
         "memory_kind": input.kind,
@@ -230,6 +233,61 @@ pub async fn delete_memory(
         "subject": null,
         "object": null
     }]);
+    let _ = post_json(
+        state,
+        "/mutate?commitNow=true",
+        &json!({"delete": deletion}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Delete every memory/relation node belonging to one space. Entities are
+/// user-global and intentionally preserved.
+pub async fn delete_space_memories(
+    state: &AppState,
+    tenant_id: &str,
+    space_id: Uuid,
+) -> Result<(), ApiError> {
+    let query = format!(
+        "query {{\n  q(func: eq(space_id, {})) @filter(eq(tenant_id, {})) {{ uid }}\n}}",
+        quote(&space_id.to_string()),
+        quote(tenant_id)
+    );
+    let val = post_json(state, "/query", &json!({"query": query})).await?;
+    let uids: Vec<String> = val
+        .get("data")
+        .and_then(|d| d.get("q"))
+        .and_then(|q| q.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n.get("uid").and_then(|u| u.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let deletion: Vec<Value> = uids
+        .into_iter()
+        .map(|uid| {
+            json!({
+                "uid": uid,
+                "tenant_id": null,
+                "user_id": null,
+                "space_id": null,
+                "memory_id": null,
+                "kind": null,
+                "memory_kind": null,
+                "predicate": null,
+                "source": null,
+                "valid_from": null,
+                "valid_to": null,
+                "subject": null,
+                "object": null
+            })
+        })
+        .collect();
     let _ = post_json(
         state,
         "/mutate?commitNow=true",
@@ -359,6 +417,7 @@ pub async fn traverse(
     limit: usize,
     predicate: Option<&str>,
     direction: &str,
+    space_id: Option<Uuid>,
 ) -> Result<Vec<TraversalPath>, ApiError> {
     if starts.is_empty() || max_hops == 0 || limit == 0 {
         return Ok(Vec::new());
@@ -378,17 +437,25 @@ pub async fn traverse(
             break;
         }
         let ids: Vec<String> = frontier.iter().map(|id| quote(id)).collect();
+        let edge_filter = match space_id {
+            Some(sid) => format!(
+                "eq(tenant_id, {}) AND eq(space_id, {})",
+                quote(tenant_id),
+                quote(&sid.to_string())
+            ),
+            None => format!("eq(tenant_id, {})", quote(tenant_id)),
+        };
         let query = format!(
             r#"query {{
   q(func: eq(entity_id, [{}])) @filter(eq(tenant_id, {})) {{
     entity_id
     name
-    ~subject @filter(eq(tenant_id, {})) {{
+    ~subject @filter({}) {{
       memory_id predicate memory_kind kind source user_id valid_from valid_to
       subject {{ entity_id name }}
       object {{ entity_id name }}
     }}
-    ~object @filter(eq(tenant_id, {})) {{
+    ~object @filter({}) {{
       memory_id predicate memory_kind kind source user_id valid_from valid_to
       subject {{ entity_id name }}
       object {{ entity_id name }}
@@ -397,8 +464,8 @@ pub async fn traverse(
 }}"#,
             ids.join(", "),
             quote(tenant_id),
-            quote(tenant_id),
-            quote(tenant_id)
+            edge_filter,
+            edge_filter
         );
         let val = post_json(state, "/query", &json!({"query": query})).await?;
         let entities: Vec<EntityResult> = val
@@ -408,7 +475,6 @@ pub async fn traverse(
             .and_then(|v| serde_json::from_value::<Vec<EntityResult>>(v).ok())
             .unwrap_or_default();
 
-        let frontier_set: HashSet<String> = frontier.iter().cloned().collect();
         let mut next_frontier: Vec<String> = Vec::new();
         let mut by_id: HashMap<String, EntityResult> = HashMap::new();
         for e in &entities {
@@ -492,13 +558,10 @@ pub async fn traverse(
                     visited.insert(other_id.clone());
                     next_frontier.push(other_id);
                 }
-                // Avoid pushing duplicates within this frontier.
-                let _ = &frontier_set;
             }
         }
-        // Bound frontier growth deterministically.
-        next_frontier.sort();
-        next_frontier.dedup();
+        // Preserve discovery/seed order (semantic seeds stay score-ranked) and
+        // bound growth deterministically; `visited` prevents duplicates.
         next_frontier.truncate(64);
         frontier = next_frontier;
     }
@@ -514,6 +577,7 @@ mod tests {
         for pred in [
             "tenant_id:",
             "user_id:",
+            "space_id:",
             "entity_id:",
             "memory_id:",
             "predicate:",

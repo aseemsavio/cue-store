@@ -20,6 +20,7 @@ import uuid
 BASE = os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/")
 QDRANT = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
 COLLECTION = os.environ.get("QDRANT_COLLECTION", "memories_v1")
+ENTITIES_COLLECTION = os.environ.get("QDRANT_ENTITIES_COLLECTION", "entities_v1")
 
 PASSED = 0
 
@@ -255,6 +256,35 @@ check(
     st == 200 and len(paths) == 2 and {p.get("hops") for p in paths} == {1, 2},
     "real Dgraph 2-hop traversal returns both relations",
 )
+
+# Entity card vectors are written by the outbox, then drive semantic graph entry.
+deadline = time.time() + 15
+ent_pt = None
+while time.time() < deadline:
+    st, _, body = request("GET", f"{QDRANT}/collections/{ENTITIES_COLLECTION}/points/{alice_id}")
+    if st == 200:
+        ent_pt = jbody(body)
+        if ent_pt is not None and ent_pt.get("result"):
+            break
+    time.sleep(0.3)
+check(ent_pt is not None and ent_pt.get("result") is not None, "entity card indexed in entities_v1")
+st, _, body = request("POST", "/v1/graph/traverse", {
+    "entity": alice, "depth": 1, "direction": "out", "limit": 10, "semantic": True
+})
+sem_tr = jbody(body)
+check(
+    st == 200
+    and any(s.get("id") == alice_id for s in sem_tr.get("seeds", []))
+    and any(p.get("memory_id") == g_ids[0] for p in sem_tr.get("paths", [])),
+    "real semantic entity resolution seeds Dgraph traversal",
+)
+st, _, body = request("GET", f"/v1/graph/entities?semantic=true&q={urllib.parse.quote(alice)}")
+sem_list = jbody(body)
+check(
+    st == 200 and any(e.get("id") == alice_id for e in sem_list.get("entities", [])),
+    "real semantic entity list search",
+)
+
 st, _, body = request("POST", "/v1/graph/relations/batch-delete", {"ids": g_ids})
 check(st == 200 and jbody(body).get("deleted") == 2, "real graph batch delete")
 st, _, body = request("POST", "/v1/graph/traverse", {

@@ -13,11 +13,15 @@ pub fn unix_ts(t: time::OffsetDateTime) -> i64 {
     t.unix_timestamp()
 }
 
-fn collection_url(state: &AppState, suffix: &str) -> String {
+fn collection_url_for(state: &AppState, collection: &str, suffix: &str) -> String {
     format!(
         "{}/collections/{}{}",
-        state.config.qdrant_url, state.config.qdrant_collection, suffix
+        state.config.qdrant_url, collection, suffix
     )
+}
+
+fn collection_url(state: &AppState, suffix: &str) -> String {
+    collection_url_for(state, &state.config.qdrant_collection, suffix)
 }
 
 fn with_qdrant_auth(state: &AppState, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -61,9 +65,13 @@ async fn qdrant_json(
         .map_err(|e| ApiError::IndexingUnavailable(format!("qdrant bad response: {e}")))
 }
 
-/// Create the collection and payload indexes if missing. Idempotent.
-pub async fn ensure_collection(state: &AppState) -> Result<(), ApiError> {
-    let url = collection_url(state, "");
+/// Create one Qdrant collection and its payload indexes if missing. Idempotent.
+async fn ensure_collection_named(
+    state: &AppState,
+    collection: &str,
+    indexes: &[(&str, &str)],
+) -> Result<(), ApiError> {
+    let url = collection_url_for(state, collection, "");
     let exists = with_qdrant_auth(state, state.http.get(&url).timeout(Duration::from_secs(3)))
         .send()
         .await
@@ -108,24 +116,9 @@ pub async fn ensure_collection(state: &AppState) -> Result<(), ApiError> {
         }
     }
     // Payload indexes are required for fast tenant/scope/validity filtering.
-    let indexes: [(&str, &str); 13] = [
-        ("tenant_id", "keyword"),
-        ("user_id", "keyword"),
-        ("kind", "keyword"),
-        ("memory_kind", "keyword"),
-        ("predicate", "keyword"),
-        ("subject_id", "keyword"),
-        ("object_id", "keyword"),
-        ("source", "keyword"),
-        ("doc_id", "keyword"),
-        ("doc_version_id", "keyword"),
-        ("valid_from_ts", "integer"),
-        ("valid_to_ts", "integer"),
-        ("chunk_no", "integer"),
-    ];
     for (field, schema) in indexes {
         let body = json!({"field_name": field, "field_schema": schema});
-        let idx_url = collection_url(state, "/index");
+        let idx_url = collection_url_for(state, collection, "/index");
         let _ = with_qdrant_auth(
             state,
             state
@@ -140,6 +133,37 @@ pub async fn ensure_collection(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Create the memories collection and payload indexes if missing. Idempotent.
+pub async fn ensure_collection(state: &AppState) -> Result<(), ApiError> {
+    let indexes: [(&str, &str); 14] = [
+        ("tenant_id", "keyword"),
+        ("user_id", "keyword"),
+        ("space_id", "keyword"),
+        ("kind", "keyword"),
+        ("memory_kind", "keyword"),
+        ("predicate", "keyword"),
+        ("subject_id", "keyword"),
+        ("object_id", "keyword"),
+        ("source", "keyword"),
+        ("doc_id", "keyword"),
+        ("doc_version_id", "keyword"),
+        ("valid_from_ts", "integer"),
+        ("valid_to_ts", "integer"),
+        ("chunk_no", "integer"),
+    ];
+    ensure_collection_named(state, &state.config.qdrant_collection, &indexes).await
+}
+
+/// Create the entities collection and payload indexes if missing. Idempotent.
+pub async fn ensure_entities_collection(state: &AppState) -> Result<(), ApiError> {
+    let indexes: [(&str, &str); 3] = [
+        ("tenant_id", "keyword"),
+        ("entity_type", "keyword"),
+        ("kind", "keyword"),
+    ];
+    ensure_collection_named(state, &state.config.qdrant_entities_collection, &indexes).await
+}
+
 pub struct PointInput {
     pub id: Uuid,
     pub dense: Vec<f32>,
@@ -147,7 +171,11 @@ pub struct PointInput {
     pub payload: Value,
 }
 
-pub async fn upsert_points(state: &AppState, points: &[PointInput]) -> Result<(), ApiError> {
+async fn upsert_points_to(
+    state: &AppState,
+    collection: &str,
+    points: &[PointInput],
+) -> Result<(), ApiError> {
     if points.is_empty() {
         return Ok(());
     }
@@ -162,29 +190,61 @@ pub async fn upsert_points(state: &AppState, points: &[PointInput]) -> Result<()
                 "payload": p.payload
             })).collect::<Vec<_>>()
         });
-        let url = collection_url(state, "/points?wait=true");
+        let url = collection_url_for(state, collection, "/points?wait=true");
         qdrant_json(state, reqwest::Method::PUT, &url, Some(body)).await?;
     }
     Ok(())
 }
 
-pub async fn delete_points(state: &AppState, ids: &[Uuid]) -> Result<(), ApiError> {
+pub async fn upsert_points(state: &AppState, points: &[PointInput]) -> Result<(), ApiError> {
+    upsert_points_to(state, &state.config.qdrant_collection, points).await
+}
+
+pub async fn upsert_entity_points(state: &AppState, points: &[PointInput]) -> Result<(), ApiError> {
+    upsert_points_to(state, &state.config.qdrant_entities_collection, points).await
+}
+
+async fn delete_points_from(
+    state: &AppState,
+    collection: &str,
+    ids: &[Uuid],
+) -> Result<(), ApiError> {
     if ids.is_empty() {
         return Ok(());
     }
     for batch in ids.chunks(256) {
         let body = json!({"points": batch.iter().map(|u| u.to_string()).collect::<Vec<_>>()});
-        let url = collection_url(state, "/points/delete?wait=true");
+        let url = collection_url_for(state, collection, "/points/delete?wait=true");
         qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
     }
     Ok(())
 }
 
-pub async fn delete_by_filter(state: &AppState, filter: Value) -> Result<(), ApiError> {
+pub async fn delete_points(state: &AppState, ids: &[Uuid]) -> Result<(), ApiError> {
+    delete_points_from(state, &state.config.qdrant_collection, ids).await
+}
+
+pub async fn delete_entity_points(state: &AppState, ids: &[Uuid]) -> Result<(), ApiError> {
+    delete_points_from(state, &state.config.qdrant_entities_collection, ids).await
+}
+
+async fn delete_by_filter_in(
+    state: &AppState,
+    collection: &str,
+    filter: Value,
+) -> Result<(), ApiError> {
     let body = json!({"filter": filter});
-    let url = collection_url(state, "/points/delete?wait=true");
+    let url = collection_url_for(state, collection, "/points/delete?wait=true");
     qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
     Ok(())
+}
+
+pub async fn delete_by_filter(state: &AppState, filter: Value) -> Result<(), ApiError> {
+    delete_by_filter_in(state, &state.config.qdrant_collection, filter).await
+}
+
+pub async fn delete_entity_by_filter(state: &AppState, filter: Value) -> Result<(), ApiError> {
+    delete_by_filter_in(state, &state.config.qdrant_entities_collection, filter).await
 }
 
 pub async fn set_payload(
@@ -211,13 +271,13 @@ pub async fn count_for_scope(
     state: &AppState,
     tenant_id: &str,
     user_id: &str,
+    space_id: Option<Uuid>,
 ) -> Result<i64, ApiError> {
-    let filter = scope_filter(
-        tenant_id,
-        user_id,
-        time::OffsetDateTime::now_utc(),
-        Vec::new(),
-    );
+    let mut extra = Vec::new();
+    if let Some(space_id) = space_id {
+        extra.push(json!({"key": "space_id", "match": {"value": space_id.to_string()}}));
+    }
+    let filter = scope_filter(tenant_id, user_id, time::OffsetDateTime::now_utc(), extra);
     let body = json!({
         "filter": filter,
         "exact": true
@@ -301,6 +361,18 @@ pub fn scope_filter(
     json!({"must": must})
 }
 
+/// Entity vectors are tenant-scoped only (entities are user-global).
+pub fn entity_filter(tenant_id: &str, entity_type: Option<&str>) -> Value {
+    let mut must = vec![
+        json!({"key": "tenant_id", "match": {"value": tenant_id}}),
+        json!({"key": "kind", "match": {"value": "entity"}}),
+    ];
+    if let Some(t) = entity_type {
+        must.push(json!({"key": "entity_type", "match": {"value": t}}));
+    }
+    json!({"must": must})
+}
+
 pub struct VectorHit {
     pub id: Uuid,
     pub score: f32,
@@ -374,6 +446,41 @@ pub async fn hybrid_search(
     sparse: &SparseVec,
     limit: usize,
 ) -> Result<Vec<VectorHit>, ApiError> {
+    hybrid_search_in_collection(
+        state,
+        &state.config.qdrant_collection,
+        filter,
+        dense,
+        sparse,
+        limit,
+        state.config.query_min_score,
+    )
+    .await
+}
+
+/// Hybrid dense + sparse entity search in the entities collection.
+pub async fn hybrid_search_entities(
+    state: &AppState,
+    filter: &Value,
+    dense: Option<&[f32]>,
+    sparse: &SparseVec,
+    limit: usize,
+    min_score: f32,
+) -> Result<Vec<VectorHit>, ApiError> {
+    let collection = state.config.qdrant_entities_collection.clone();
+    hybrid_search_in_collection(state, &collection, filter, dense, sparse, limit, min_score).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hybrid_search_in_collection(
+    state: &AppState,
+    collection: &str,
+    filter: &Value,
+    dense: Option<&[f32]>,
+    sparse: &SparseVec,
+    limit: usize,
+    min_score: f32,
+) -> Result<Vec<VectorHit>, ApiError> {
     let prefetch_limit = (limit * 4).max(40) as u64;
     let Some(body) = hybrid_query_body(
         filter,
@@ -382,11 +489,11 @@ pub async fn hybrid_search(
         limit,
         prefetch_limit,
         state.config.rrf_k,
-        state.config.query_min_score,
+        min_score,
     ) else {
         return Ok(Vec::new());
     };
-    let url = collection_url(state, "/points/query");
+    let url = collection_url_for(state, collection, "/points/query");
     let val = qdrant_json(state, reqwest::Method::POST, &url, Some(body)).await?;
     let mut out = Vec::new();
     if let Some(points) = val
@@ -491,6 +598,17 @@ mod tests {
         assert!(s.contains("tenant-a") && s.contains("user-b"));
         assert!(s.contains("valid_from_ts") && s.contains("valid_to_ts"));
         assert!(s.contains("\"lte\":1700000000") && s.contains("\"gt\":1700000000"));
+    }
+
+    #[test]
+    fn entity_filter_scopes_tenant_kind_and_optional_type() {
+        let f = entity_filter("tenant-a", None);
+        let s = f.to_string();
+        assert!(s.contains("tenant-a"));
+        assert!(s.contains("\"kind\"") && s.contains("\"entity\""));
+        assert!(!s.contains("entity_type"));
+        let typed = entity_filter("tenant-a", Some("person")).to_string();
+        assert!(typed.contains("entity_type") && typed.contains("person"));
     }
 
     #[test]

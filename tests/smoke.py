@@ -154,6 +154,72 @@ check(all(isinstance(v, int) and v >= 0 for k, v in stats.items() if k != "kinds
 st, _, body = request("GET", "/v1/admin/users?bogus=1")
 check(st == 400 and jbody(body).get("error") == "validation_error", "unknown query param rejected")
 
+# --- Spaces ---
+
+st, _, body = request("GET", "/v1/spaces")
+spaces = jbody(body).get("spaces", [])
+default_space = next((x for x in spaces if x.get("is_default")), None)
+check(st == 200 and default_space is not None and default_space.get("name") == "Default", "spaces list includes Default")
+default_space_id = default_space["id"]
+st, _, body = request("PATCH", f"/v1/spaces/{default_space_id}", {"name": "Nope"})
+check(st == 409 and jbody(body).get("error") == "conflict", "Default space patch conflicts")
+st, _, body = request("DELETE", f"/v1/spaces/{default_space_id}")
+check(st == 409 and jbody(body).get("error") == "conflict", "Default space delete conflicts")
+st, _, body = request("POST", "/v1/spaces", {"name": "Global"})
+check(st == 400 and jbody(body).get("error") == "validation_error", "Global reserved space name rejected")
+space_name = f"Smoke Space {uuid.uuid4().hex[:8]}"
+st, _, body = request("POST", "/v1/spaces", {"name": space_name, "description": "Scoped smoke space"})
+sp = jbody(body).get("space", {})
+check(st == 201 and sp.get("name") == space_name and sp.get("is_default") is False, "create space 201")
+space_id = sp["id"]
+st, _, body = request("POST", "/v1/spaces", {"name": space_name.upper()})
+check(st == 409 and jbody(body).get("error") == "conflict", "duplicate space name conflicts")
+st, _, body = request("GET", f"/v1/spaces/{space_id}")
+check(st == 200 and jbody(body).get("space", {}).get("id") == space_id, "get space")
+st, _, body = request("PATCH", f"/v1/spaces/{space_id}", {"description": "Updated scope"})
+check(st == 200 and jbody(body).get("space", {}).get("description") == "Updated scope", "update space")
+st, _, body = request("PATCH", f"/v1/spaces/{space_id}", {})
+check(st == 400 and jbody(body).get("error") == "validation_error", "empty space patch rejected")
+st, _, body = request("GET", f"/v1/spaces/{uuid.uuid4()}")
+check(st == 404 and jbody(body).get("error") == "not_found", "unknown space 404")
+
+space_marker = f"smoke space memory {uuid.uuid4()}"
+st, _, body = request("POST", "/v1/memories", {"kind": "note", "text": space_marker, "source": "space-smoke", "space_id": space_id})
+smem = jbody(body)
+check(st == 201 and smem.get("space_id") == space_id, "scoped memory stamped with space_id")
+space_mem_id = smem["id"]
+st, _, body = request("POST", "/v1/memories", {"kind": "note", "text": "bad space", "space_id": str(uuid.uuid4())})
+check(st == 404 and jbody(body).get("error") == "not_found", "unknown space write rejected")
+st, _, body = request("GET", f"/v1/memories/{space_mem_id}?space_id={default_space_id}")
+check(st == 404 and jbody(body).get("error") == "not_found", "memory lookup in wrong space 404")
+st, _, body = request("POST", "/v1/query", {"q": space_marker, "limit": 10, "include": ["memories"], "space_id": space_id})
+sq = jbody(body)
+check(st == 200 and any(m.get("id") == space_mem_id and m.get("space_id") == space_id for m in sq.get("memories", [])), "space-scoped query finds memory")
+st, _, body = request("POST", "/v1/query", {"q": space_marker, "limit": 10, "include": ["memories"], "space_id": default_space_id})
+dq = jbody(body)
+check(st == 200 and all(m.get("space_id") == default_space_id and m.get("id") != space_mem_id for m in dq.get("memories", [])), "space-scoped query excludes other spaces")
+st, _, body = request("POST", "/v1/query", {"q": space_marker, "limit": 10, "include": ["memories"]})
+check(st == 200 and any(m.get("id") == space_mem_id for m in jbody(body).get("memories", [])), "global query spans spaces")
+st, _, body = request("GET", f"/v1/spaces/not-a-uuid")
+check(st == 400 and jbody(body).get("error") == "validation_error", "bad space id rejected")
+st, _, body = request("POST", "/v1/query", {"q": "x", "space_id": space_id, "filters": {"space_id": default_space_id}})
+check(st == 400 and jbody(body).get("error") == "validation_error", "conflicting query space filter rejected")
+st, _, body = request("GET", f"/v1/stats?space_id={space_id}")
+check(st == 200 and jbody(body).get("memories", 0) >= 1, "space-scoped stats")
+st, _, body = request("GET", f"/v1/memories?limit=1&space_id={default_space_id}")
+cur = jbody(body).get("next_cursor")
+if cur:
+    st, _, body = request("GET", f"/v1/memories?limit=1&space_id={space_id}&cursor={urllib.parse.quote(cur)}")
+    check(st == 400 and jbody(body).get("error") == "validation_error", "cursor bound to space filter")
+st, _, body = request("POST", "/v1/memories", {"kind": "note", "text": "cross space supersede", "space_id": default_space_id, "supersedes": space_mem_id})
+check(st == 409 and jbody(body).get("error") == "conflict", "cross-space supersede conflicts")
+st, _, _ = request("DELETE", f"/v1/spaces/{space_id}")
+check(st == 204, "delete space 204")
+st, _, body = request("GET", f"/v1/memories/{space_mem_id}")
+check(st == 404, "deleted space memory cascaded")
+st, _, body = request("POST", "/v1/memories", {"kind": "note", "text": "after delete", "space_id": space_id})
+check(st == 404, "deleted space rejects writes")
+
 # --- Cross-origin cookie mutation guard ---
 
 st, _, body = request(
@@ -350,6 +416,77 @@ tr_in = jbody(body)
 check(st == 200 and not any(p["memory_id"] == rel_id for p in tr_in.get("paths", [])), "traverse incoming excludes outgoing")
 st, _, body = request("POST", "/v1/graph/traverse", {"entity": "no such entity graph", "depth": 1})
 check(st == 404 and jbody(body).get("error") == "not_found", "traverse unknown entity 404")
+
+# --- Semantic entity search (vectors indexed via outbox) ---
+sem_q = urllib.parse.quote(alice)
+sem_found = None
+deadline = time.time() + 10
+while time.time() < deadline:
+    st, _, body = request("GET", f"/v1/graph/entities?semantic=true&q={sem_q}&limit=10")
+    if st == 200:
+        sem_found = jbody(body)
+        if any(e.get("id") == alice_id for e in sem_found.get("entities", [])):
+            break
+    time.sleep(0.3)
+check(
+    sem_found is not None
+    and any(e.get("id") == alice_id and "score" in e for e in sem_found.get("entities", []))
+    and sem_found.get("next_cursor") is None,
+    "semantic entity search finds created entity with score",
+)
+st, _, body = request(
+    "POST",
+    "/v1/graph/traverse",
+    {"entity": alice, "depth": 1, "direction": "out", "limit": 10, "semantic": True},
+)
+sem_tr = jbody(body)
+check(
+    st == 200
+    and any(s.get("id") == alice_id for s in sem_tr.get("seeds", []))
+    and any(p.get("memory_id") == rel_id for p in sem_tr.get("paths", []))
+    and sem_tr.get("degraded") is False,
+    "semantic graph traverse resolves seeds and returns relations",
+)
+st, _, body = request(
+    "POST",
+    "/v1/graph/traverse",
+    {"entity": f"zzzz {uuid.uuid4().hex}", "depth": 1, "semantic": True},
+)
+check(st == 404 and jbody(body).get("error") == "not_found", "semantic traverse unknown entity 404")
+st, _, body = request(
+    "POST",
+    "/v1/graph/traverse",
+    {"entity": {"id": alice_id}, "depth": 1, "semantic": True},
+)
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic traverse rejects id ref")
+st, _, body = request("GET", "/v1/graph/entities?semantic=true&limit=10")
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic entity search requires q")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/entities?semantic=true&q={sem_q}&cursor=bad.cursor",
+)
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic entity search rejects cursor")
+st, _, body = request("GET", f"/v1/graph/entities?semantic=maybe&q={sem_q}")
+check(st == 400 and jbody(body).get("error") == "validation_error", "semantic entity search rejects bad flag")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/entities?semantic=true&q={sem_q}&space_id={default_space_id}",
+)
+check(
+    st == 200 and any(e.get("id") == alice_id for e in jbody(body).get("entities", [])),
+    "semantic entity search includes entity in its space",
+)
+st, _, body = request("POST", "/v1/spaces", {"name": f"Sem Space {uuid.uuid4().hex[:8]}"})
+sem_space = jbody(body).get("space", {}).get("id")
+st, _, body = request(
+    "GET",
+    f"/v1/graph/entities?semantic=true&q={sem_q}&space_id={sem_space}",
+)
+check(
+    st == 200 and all(e.get("id") != alice_id for e in jbody(body).get("entities", [])),
+    "semantic entity search excludes entity from other space",
+)
+request("DELETE", f"/v1/spaces/{sem_space}")
 
 batch_marker = uuid.uuid4().hex
 batch_body = {
@@ -658,6 +795,7 @@ expected_tools = [
     "create_document", "add_document_version", "get_document", "delete_document",
     "remember_relations", "query_graph", "forget_relations",
     "remember_memories", "forget_memories", "create_documents", "add_document_versions",
+    "create_space", "list_spaces", "update_space", "delete_space",
 ]
 check(st == 200 and info.get("name") == "cue-store", "GET /mcp discovery")
 check(info.get("tools") == expected_tools, "MCP tool names and order")
@@ -705,6 +843,20 @@ mcp_alice_id = mr["relations"][0]["subject"]["id"]
 st, res = call("query_graph", {"entity": mcp_alice, "depth": 1, "limit": 10})
 qg = res.get("structuredContent", {})
 check(st == 200 and any(p["memory_id"] in mcp_rel_ids for p in qg.get("paths", [])), "MCP query_graph")
+qgs = None
+deadline = time.time() + 10
+while time.time() < deadline:
+    st, res = call("query_graph", {"entity": mcp_alice, "depth": 1, "limit": 10, "semantic": True})
+    qgs = res.get("structuredContent", {})
+    if any(s.get("id") == mcp_alice_id for s in qgs.get("seeds", [])):
+        break
+    time.sleep(0.3)
+check(
+    st == 200
+    and any(s.get("id") == mcp_alice_id for s in qgs.get("seeds", []))
+    and any(p["memory_id"] in mcp_rel_ids for p in qgs.get("paths", [])),
+    "MCP query_graph semantic",
+)
 st, res = call("remember_relations", {"relations": [{"subject": mcp_alice, "predicate": "", "object": "x"}]})
 check(res.get("isError") is True, "MCP remember_relations validation error")
 st, res = call("forget_relations", {"ids": mcp_rel_ids})
@@ -751,6 +903,24 @@ st, res = call("get_document", {"doc_id": mcp_doc, "version": 1})
 check(st == 200 and res.get("structuredContent", {}).get("version") == 1, "MCP get_document")
 st, res = call("delete_document", {"doc_id": mcp_doc})
 check(st == 200 and res.get("structuredContent", {}).get("deleted") is True, "MCP delete_document")
+
+st, res = call("create_space", {"name": f"MCP Space {uuid.uuid4().hex[:8]}", "description": "mcp"})
+ms = res.get("structuredContent", {}).get("space", {})
+check(st == 200 and "isError" not in res and ms.get("id"), "MCP create_space")
+mcp_space_id = ms["id"]
+st, res = call("list_spaces", {})
+check(st == 200 and any(x.get("id") == mcp_space_id for x in res.get("structuredContent", {}).get("spaces", [])), "MCP list_spaces")
+st, res = call("update_space", {"id": mcp_space_id, "description": "updated"})
+check(st == 200 and res.get("structuredContent", {}).get("space", {}).get("description") == "updated", "MCP update_space")
+st, res = call("remember", {"kind": "note", "text": f"mcp space memory {uuid.uuid4()}", "space_id": mcp_space_id})
+mcp_space_mem = res.get("structuredContent", {})
+check(st == 200 and mcp_space_mem.get("space_id") == mcp_space_id, "MCP remember in space")
+st, res = call("query", {"q": "mcp space memory", "limit": 5, "include": ["memories"], "space_id": mcp_space_id})
+check(st == 200 and any(m.get("id") == mcp_space_mem.get("id") for m in res.get("structuredContent", {}).get("memories", [])), "MCP query scoped to space")
+st, res = call("delete_space", {"id": mcp_space_id})
+check(st == 200 and res.get("structuredContent", {}).get("deleted") is True, "MCP delete_space")
+st, res = call("get_memory", {"id": mcp_space_mem.get("id")})
+check(res.get("isError") is True, "MCP delete_space cascades memory")
 
 st, r = rpc("tools/call", {"name": "get_memory", "arguments": {"id": "bad"}}, 3)
 check(st == 200 and r["result"].get("isError") is True, "MCP tool error result")

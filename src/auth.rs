@@ -705,6 +705,7 @@ pub async fn upsert_user(
     .bind(tenant_id)
     .fetch_one(pool)
     .await?;
+    crate::spaces::ensure_default_space_for(pool, tenant_id, id).await?;
     Ok(id)
 }
 

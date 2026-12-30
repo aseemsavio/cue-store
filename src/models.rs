@@ -15,6 +15,7 @@ pub const MEMORY_GET_INCLUDES: &[&str] = &[
     "history",
 ];
 pub const DOCUMENT_GET_INCLUDES: &[&str] = &[
+    "space_id",
     "title",
     "mime",
     "current_version",
@@ -43,6 +44,7 @@ pub struct CreateMemoryRequest {
     pub valid_to: Option<String>,
     pub supersedes: Option<Uuid>,
     pub source: Option<String>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +57,7 @@ pub struct CreateRelationRequest {
     pub valid_to: Option<String>,
     pub supersedes: Option<Uuid>,
     pub source: Option<String>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,42 +77,49 @@ pub struct EntityIdRef {
 #[serde(deny_unknown_fields)]
 pub struct CreateRelationsBatchRequest {
     pub relations: Vec<CreateRelationRequest>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchDeleteRelationsRequest {
     pub ids: Vec<Uuid>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateMemoriesBatchRequest {
     pub memories: Vec<CreateMemoryRequest>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteMemoriesBatchRequest {
     pub ids: Vec<Uuid>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDocumentsBatchRequest {
     pub documents: Vec<CreateDocumentRequest>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddVersionsBatchRequest {
     pub versions: Vec<AddVersionRequest>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteDocumentsBatchRequest {
     pub ids: Vec<Uuid>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,6 +128,7 @@ pub struct CreateImportRequest {
     pub kind: String,
     pub memories: Option<Vec<CreateMemoryRequest>>,
     pub documents: Option<Vec<CreateDocumentRequest>>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,6 +140,8 @@ pub struct TraverseRequest {
     pub predicate: Option<String>,
     pub as_of: Option<String>,
     pub limit: Option<usize>,
+    pub space_id: Option<Uuid>,
+    pub semantic: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -137,6 +150,7 @@ pub struct FiltersInput {
     pub kinds: Option<Vec<String>>,
     pub ids: Option<Vec<Uuid>>,
     pub source: Option<String>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -155,6 +169,7 @@ pub struct QueryRequest {
     pub limit: Option<usize>,
     pub token_budget: Option<usize>,
     pub cursor: Option<String>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +188,7 @@ pub struct CreateDocumentRequest {
     pub content: Option<String>,
     pub chunks: Option<Vec<ChunkInput>>,
     pub valid_from: Option<String>,
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +197,21 @@ pub struct AddVersionRequest {
     pub content: Option<String>,
     pub chunks: Option<Vec<ChunkInput>>,
     pub valid_from: Option<String>,
+    pub space_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSpaceRequest {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSpaceRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
 }
 
 pub fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {

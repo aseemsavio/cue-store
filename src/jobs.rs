@@ -5,8 +5,11 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::auth::AppState;
+use crate::cleanup;
+use crate::embed::sparse_bm25;
+use crate::entity::{derive_entity_text, entity_payload};
 use crate::graph;
-use crate::vectors;
+use crate::vectors::{self, PointInput};
 
 pub const CLEANUP_INTERVAL_SECS: u64 = 30;
 pub const CLEANUP_BATCH: i64 = 20;
@@ -51,6 +54,28 @@ async fn execute_job(state: &AppState, job: &JobRow) -> Result<(), String> {
             }
             Ok(())
         }
+        "qdrant_entities" => {
+            if let Some(ids) = job.payload.get("point_ids").and_then(|v| v.as_array()) {
+                let mut out = Vec::new();
+                for v in ids {
+                    let id = v
+                        .as_str()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or_else(|| "invalid entity point id".to_string())?;
+                    out.push(id);
+                }
+                vectors::delete_entity_points(state, &out)
+                    .await
+                    .map_err(|e| e.description())?;
+            } else if let Some(filter) = job.payload.get("filter") {
+                vectors::delete_entity_by_filter(state, filter.clone())
+                    .await
+                    .map_err(|e| e.description())?;
+            } else {
+                return Err("qdrant_entities cleanup payload missing point_ids/filter".into());
+            }
+            Ok(())
+        }
         "dgraph" => {
             let kind = job
                 .payload
@@ -78,6 +103,18 @@ async fn execute_job(state: &AppState, job: &JobRow) -> Result<(), String> {
                         .and_then(|s| Uuid::parse_str(s).ok())
                         .ok_or_else(|| "invalid entity_id".to_string())?;
                     graph::delete_entity(state, &job.tenant_id, id)
+                        .await
+                        .map_err(|e| e.description())?;
+                    Ok(())
+                }
+                "space" => {
+                    let id = job
+                        .payload
+                        .get("space_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or_else(|| "invalid space_id".to_string())?;
+                    graph::delete_space_memories(state, &job.tenant_id, id)
                         .await
                         .map_err(|e| e.description())?;
                     Ok(())
@@ -201,6 +238,10 @@ pub async fn purge_once(state: &AppState) -> Result<(), String> {
     .map_err(|e| format!("purge orphan query: {e}"))?;
     for (id, tenant) in orphans {
         let _ = graph::delete_entity(state, &tenant, id).await;
+        if let Err(e) = vectors::delete_entity_points(state, &[id]).await {
+            tracing::warn!(error = %e, "entity vector delete failed; enqueueing cleanup");
+            cleanup::enqueue_qdrant_entity_points(&state.pool, &tenant, &[id]).await;
+        }
         let _ = sqlx::query("DELETE FROM entities WHERE id=$1 AND tenant_id=$2")
             .bind(id)
             .bind(&tenant)
@@ -208,6 +249,95 @@ pub async fn purge_once(state: &AppState) -> Result<(), String> {
             .await;
     }
     Ok(())
+}
+
+pub const ENTITY_BACKFILL_BATCH: i64 = 50;
+
+/// Index entities that were created before vector indexing existed, or whose
+/// outbox job failed. Idempotent; safe to run on every replica.
+pub async fn backfill_entity_vectors(state: &AppState) -> Result<usize, String> {
+    #[derive(sqlx::FromRow)]
+    struct BackfillRow {
+        id: Uuid,
+        tenant_id: String,
+        entity_type: String,
+        canonical_name: String,
+        display_name: String,
+        aliases: Vec<String>,
+    }
+    let rows: Vec<BackfillRow> = sqlx::query_as(
+        r#"SELECT id, tenant_id, type AS entity_type, canonical_name, display_name, aliases
+           FROM entities
+           WHERE vector_indexed_at IS NULL
+             AND created_at < now() - interval '10 seconds'
+           ORDER BY created_at ASC, id ASC
+           LIMIT $1"#,
+    )
+    .bind(ENTITY_BACKFILL_BATCH)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| format!("entity backfill select: {e}"))?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let texts: Vec<String> = rows
+        .iter()
+        .map(|r| derive_entity_text(&r.display_name, &r.aliases, &r.entity_type))
+        .collect();
+    let dense_vecs = state
+        .embedder
+        .embed_batched(&texts)
+        .await
+        .map_err(|e| format!("entity backfill embed: {e}"))?;
+    if dense_vecs.len() != rows.len()
+        || dense_vecs
+            .iter()
+            .any(|v| v.len() != state.config.embedding_dim)
+    {
+        return Err("entity backfill embed: shape mismatch".into());
+    }
+    let points: Vec<PointInput> = rows
+        .iter()
+        .zip(texts.iter())
+        .zip(dense_vecs)
+        .map(|((row, text), dense)| PointInput {
+            id: row.id,
+            dense,
+            sparse: sparse_bm25(text),
+            payload: entity_payload(
+                &row.tenant_id,
+                row.id,
+                &row.entity_type,
+                &row.canonical_name,
+                &row.display_name,
+            ),
+        })
+        .collect();
+    vectors::upsert_entity_points(state, &points)
+        .await
+        .map_err(|e| format!("entity backfill upsert: {}", e.description()))?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let existing: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM entities WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| format!("entity backfill verify: {e}"))?;
+    for row in &rows {
+        if !existing.iter().any(|(id,)| *id == row.id) {
+            if let Err(e) = vectors::delete_entity_points(state, &[row.id]).await {
+                tracing::warn!(error = %e, "failed to clean up deleted entity vector during backfill");
+                cleanup::enqueue_qdrant_entity_points(&state.pool, &row.tenant_id, &[row.id]).await;
+            }
+        }
+    }
+    sqlx::query(
+        "UPDATE entities SET vector_indexed_at=now() WHERE id = ANY($1) AND vector_indexed_at IS NULL",
+    )
+    .bind(&ids)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| format!("entity backfill mark: {e}"))?;
+    Ok(rows.len())
 }
 
 pub async fn cleanup_loop(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
@@ -218,6 +348,9 @@ pub async fn cleanup_loop(state: Arc<AppState>, mut shutdown: watch::Receiver<bo
             _ = tokio::time::sleep(Duration::from_secs(CLEANUP_INTERVAL_SECS)) => {
                 if let Err(e) = process_cleanup_once(&state).await {
                     tracing::error!(error = %e, "cleanup worker pass failed");
+                }
+                if let Err(e) = backfill_entity_vectors(&state).await {
+                    tracing::error!(error = %e, "entity vector backfill pass failed");
                 }
             }
             _ = shutdown.changed() => {

@@ -36,7 +36,7 @@ same-origin `Origin` or `Referer`. Foreign, `null`, or missing values return
 | 401 | `unauthenticated` | Missing/invalid credentials or session; `WWW-Authenticate: Bearer realm="cue-store"` |
 | 403 | `missing_tenant`, `insufficient_scope`, `forbidden` | No tenant claim, missing permission, non-admin admin route, cross-origin cookie mutation |
 | 404 | `not_found` | Unknown or cross-tenant/cross-user resource or no version valid at `as_of` |
-| 409 | `superseded`, `idempotency_mismatch` | Concurrent supersession/version conflict, or reused idempotency key with a different body |
+| 409 | `superseded`, `idempotency_mismatch`, `conflict` | Concurrent supersession/version conflict, reused idempotency key with a different body, duplicate space name, Default space mutation, or cross-space supersession |
 | 413 | `payload_too_large` | Text/chunk/document/body exceeds configured limit |
 | 429 | `rate_limited` | DCR per-IP hourly limit exceeded (`Retry-After` header) |
 | 503 | `indexing_unavailable` | Embedding/store failure during a write, or draining server on `/v1/*` |
@@ -135,7 +135,8 @@ Keys are non-admin, cannot impersonate, and authenticate `/v1/*` and `/mcp` as
 ### Storage metrics
 
 `GET /v1/stats` requires authentication and returns counts scoped to the caller's tenant
-and user (including historical memories and superseded document versions):
+and user (including historical memories and superseded document versions). Pass optional
+`?space_id=<uuid>` to scope every count to one space; omit it for all spaces:
 
 ```json
 {
@@ -154,6 +155,34 @@ and user (including historical memories and superseded document versions):
 graph entity IDs referenced by those relations, and `vectors` is an exact count of Qdrant points
 for the scope (falling back to `memories + chunks` if Qdrant is unavailable).
 
+### Spaces
+
+Spaces are per-user collections for memories, relations, and documents. Every user has an
+immutable `Default` space, created automatically, which is the write target when `space_id`
+is omitted. A virtual `Global` view (the absence of `space_id`) reads across all spaces.
+Entities are user-global and may be referenced from relations in any space.
+
+All read endpoints accept optional `?space_id=<uuid>` (or body `space_id` where noted) to
+scope results; omitting it spans all spaces. All write endpoints accept optional `space_id`;
+an explicit unknown or foreign ID returns `404 not_found`. Cursors bind the requested
+space filter, so reusing a cursor under a different `space_id` returns `400 validation_error`.
+Superseding a memory, relation, or document version in another space returns `409 conflict`.
+
+Space JSON: `{"id","name","description","is_default","created_at","updated_at"}`.
+Names are unique per user (case-insensitive, max 100 chars); `description` is optional
+(max 500 chars); `Global` is reserved; `Default` cannot be edited or deleted.
+
+| Route | Body | Response |
+|---|---|---|
+| `GET /v1/spaces` | — | `200 {"spaces":[...]}` ordered Default first, then oldest first |
+| `POST /v1/spaces` | `{"name","description"?}` | `201 {"space":{...}}` (`409 conflict` on duplicate name) |
+| `GET /v1/spaces/{id}` | — | `200 {"space":{...}}` |
+| `PATCH /v1/spaces/{id}` | `{"name"?, "description"?}` (at least one) | `200 {"space":{...}}`; Default returns `409 conflict` |
+| `DELETE /v1/spaces/{id}` | — | `204`; cascades memories, relations, documents/versions/chunks and cleans Qdrant and Dgraph; Default returns `409 conflict` |
+
+Space management requires only authentication (no extra permission beyond the caller's own
+spaces). Creating, updating, and deleting spaces is audited.
+
 ### Memories
 
 Permissions: `memories:read`, `memories:write`, `memories:delete`.
@@ -171,16 +200,18 @@ optional (open-ended). `as_of` defaults to now.
   "valid_from": "2026-01-01T00:00:00Z",
   "valid_to": "2027-01-01T00:00:00Z",
   "supersedes": "uuid-of-previous-memory",
-  "source": "runbook"
+  "source": "runbook",
+  "space_id": "uuid-of-space"
 }
 ```
 
 - `text` is required and must be non-empty; max `MAX_INLINE_TEXT_BYTES` (`413 payload_too_large`).
 - Subject-predicate-object relations are written through the separate Graph API below.
-- `supersedes` must be a visible memory in the same tenant/user. It is closed at the new
-  memory's `valid_from` (`valid_to = valid_from`) and the new row links `supersedes_id`.
-  If the previous memory was already superseded or has a conflicting validity window,
-  returns `409 superseded`.
+- `space_id` defaults to the user's `Default` space when omitted.
+- `supersedes` must be a visible memory in the same tenant/user and the same space. It is
+  closed at the new memory's `valid_from` (`valid_to = valid_from`) and the new row links
+  `supersedes_id`. If the previous memory was already superseded or has a conflicting
+  validity window, returns `409 superseded`; a different space returns `409 conflict`.
 - Supports `Idempotency-Key` (see below).
 - Returns `201` with a memory detail object (all fields, including `history`).
 
@@ -195,12 +226,13 @@ Memory detail fields:
 | `valid` | `{"from","to","as_of","is_valid"}` |
 | `supersedes_id`, `superseded_by` | Supersession links (nullable UUIDs) |
 | `source` | Optional source string |
+| `space_id` | Space UUID |
 | `created_at` | RFC 3339 timestamp |
 | `history` | Array of `{id,kind,text,valid_from,valid_to,created_at,supersedes_id,superseded_by}` from oldest to newest in the chain |
 
 #### List — `GET /v1/memories`
 
-Query parameters: `kind`, `kinds` (comma separated), `source`, `as_of`, `limit`
+Query parameters: `kind`, `kinds` (comma separated), `source`, `space_id`, `as_of`, `limit`
 (default 50, 1..100), `cursor`, `include`.
 
 - Default `include` projects `kind,text,valid,superseded_by,source,created_at` plus
@@ -213,12 +245,14 @@ Query parameters: `kind`, `kinds` (comma separated), `source`, `as_of`, `limit`
 #### Get — `GET /v1/memories/{id}`
 
 Query parameters: `include` (same allowed list, default all including `history`),
-`as_of`. The memory row is returned regardless of current validity; `valid.is_valid`
+`as_of`, `space_id`. When `space_id` is supplied, a memory in another space returns `404`.
+The memory row is returned regardless of current validity; `valid.is_valid`
 reports validity at `as_of`, and `history` is the full supersession chain. `404` for
 unknown or cross-tenant IDs.
 
 #### Delete — `DELETE /v1/memories/{id}`
 
+Optional query parameter `space_id` restricts deletion to that space (`404` otherwise).
 Hard deletes the text memory from Postgres and Qdrant. Returns `204`. External store
 failures roll back and return `503 indexing_unavailable`.
 
@@ -244,13 +278,16 @@ relation writes. Predicates are canonicalized through synonyms and auto-created 
   "valid_from": "2026-01-01T00:00:00Z",
   "valid_to": null,
   "supersedes": "uuid-of-previous-relation",
-  "source": "crm"
+  "source": "crm",
+  "space_id": "uuid-of-space"
 }
 ```
 
-`subject` and `object` accept a name string or `{"id": "uuid"}`. `supersedes` closes the
-previous relation at the new `valid_from` and returns `409 superseded` on conflicts. Supports
-`Idempotency-Key`. Returns `201`:
+`subject` and `object` accept a name string or `{"id": "uuid"}`. `space_id` defaults to
+Default. Entities are user-global, so a relation in one space may reference an entity that
+appears in another. `supersedes` closes the previous relation at the new `valid_from` and
+returns `409 superseded` on conflicts (`409 conflict` when the previous relation is in a
+different space). Supports `Idempotency-Key`. Returns `201`:
 
 ```json
 {
@@ -264,32 +301,36 @@ previous relation at the new `valid_from` and returns `409 superseded` on confli
   "supersedes_id": null,
   "superseded_by": null,
   "source": "crm",
+  "space_id": "uuid-of-space",
   "created_at": "..."
 }
 ```
 
 #### Batch create — `POST /v1/graph/relations/batch`
 
-Body `{"relations": [ ... ]}` (1..100 items). All-or-nothing: any invalid item rejects the
-batch before durable writes. Embeds derived relation text, inserts rows, mirrors Qdrant and
+Body `{"relations": [ ... ], "space_id": "uuid"}` (1..100 items). The top-level `space_id`
+is the fallback for items without their own; each item may override it. All-or-nothing: any
+invalid item rejects the batch before durable writes. Embeds derived relation text, inserts rows, mirrors Qdrant and
 Dgraph, and rolls back on index failure (`503 indexing_unavailable`). Supports
 `Idempotency-Key`. Returns `201 {"relations":[...], "count": n}`.
 
 #### List — `GET /v1/graph/relations`
 
-Query parameters: `subject_id`, `object_id`, `predicate`, `source`, `as_of`, `limit`
-(default 50, 1..100), `cursor`. Returns relations valid at `as_of`, ordered
+Query parameters: `subject_id`, `object_id`, `predicate`, `source`, `space_id`, `as_of`,
+`limit` (default 50, 1..100), `cursor`. Returns relations valid at `as_of`, ordered
 `created_at DESC, id DESC`: `200 {"relations":[...], "next_cursor":"..."|null}`.
 
 #### Delete — `DELETE /v1/graph/relations/{id}`
 
-Hard deletes one relation from Postgres, Qdrant, and Dgraph. Returns `204`; `404` for unknown
-or cross-tenant/user IDs; `503 indexing_unavailable` on external failure with restore.
+Optional query parameter `space_id` restricts deletion to that space. Hard deletes one
+relation from Postgres, Qdrant, and Dgraph. Returns `204`; `404` for unknown or
+cross-tenant/user IDs (or a different space); `503 indexing_unavailable` on external failure
+with restore.
 
 #### Batch delete — `POST /v1/graph/relations/batch-delete`
 
-Body `{"ids": ["uuid", ...]}` (1..100 unique IDs). All-or-nothing; supports
-`Idempotency-Key`. Returns `200`:
+Body `{"ids": ["uuid", ...], "space_id": "uuid"?}` (1..100 unique IDs). Optional `space_id`
+restricts deletion to that space. All-or-nothing; supports `Idempotency-Key`. Returns `200`:
 
 ```json
 {
@@ -301,11 +342,20 @@ Body `{"ids": ["uuid", ...]}` (1..100 unique IDs). All-or-nothing; supports
 
 #### Entities — `GET /v1/graph/entities`, `GET /v1/graph/entities/{id}`
 
-List parameters: `q` (matches canonical name, display name, or aliases), `type`, `limit`
-(default 50, 1..100), `cursor`. Returns
+List parameters: `q` (matches canonical name, display name, or aliases), `type`, `space_id`,
+`limit` (default 50, 1..100), `cursor`, `semantic` (`true`/`false`, default `false`). With
+`space_id`, only entities referenced by a relation in that space are listed. Returns
 `{"entities":[{"id","type","canonical_name","display_name","aliases","created_at"}],"next_cursor"}`.
-Get returns the entity plus `as_of` and active `relations` for the caller (`limit` default
-50, 1..100); unknown or cross-tenant IDs return `404`.
+With `semantic=true`, `q` is searched via hybrid dense + sparse similarity over entity cards
+(display name, aliases, type) instead of substring matching; results are score-ordered,
+include a `score` field per entity (hybrid RRF fusion score), return `"next_cursor": null`
+(cursors are rejected), and the response includes `"degraded": false|true` (true when the
+query embedding fell back to sparse-only).
+Entity vectors are stored in the tenant-scoped `entities_v1` collection and validated against
+Postgres before returning, so stale/deleted points never surface. `semantic=true` requires
+`q`; unknown or cross-tenant IDs return `404`. Get returns the entity plus `as_of` and active
+`relations` for the caller (`space_id` scopes the relations; `limit` default 50, 1..100);
+unknown or cross-tenant IDs return `404`.
 
 #### Traverse — `POST /v1/graph/traverse`
 
@@ -316,14 +366,27 @@ Get returns the entity plus `as_of` and active `relations` for the caller (`limi
   "direction": "both",
   "predicate": "WORKS_AT",
   "as_of": "2026-06-01T00:00:00Z",
-  "limit": 50
+  "limit": 50,
+  "space_id": "uuid-of-space",
+  "semantic": false
 }
 ```
 
 `entity` accepts a name string or `{"id": "uuid"}`; `depth` is 1 or 2 (default 1),
 `direction` is `out`, `in`, or `both` (default `both`), `limit` is 1..100. Traversal is
-tenant/user and validity filtered via Dgraph. Returns
+tenant/user and validity filtered via Dgraph; optional `space_id` limits traversal to
+relations in that space. Returns
 `{"entity":{"id","name"},"depth","direction","as_of","paths":[{"from","predicate","to","memory_id","kind","source","hops","direction","valid_from","valid_to"}]}`.
+
+With `semantic: true`, `entity` must be a name string. The name is embedded and matched
+against entity cards via hybrid dense + sparse search (top `ENTITY_SEARCH_LIMIT` seeds,
+dense threshold `ENTITY_SEARCH_MIN_SCORE`), and traversal starts from all returned entity
+seeds in score order. The response additionally includes
+`"seeds":[{"id","name","score"}]` and `"degraded": false|true` (true when query embedding
+fell back to sparse-only). `entity` is the top seed. If no entity matches, returns
+`404 not_found`; IDs combined with `semantic: true` are rejected with `400`. Entity-card
+vectors are indexed on entity creation through the outbox and backfilled for pre-existing
+entities; deleted entities are removed from Qdrant and ghost points are filtered out.
 Unknown entities return `404`; Dgraph failures return `503 indexing_unavailable`.
 
 ### Query — `POST /v1/query`
@@ -343,7 +406,8 @@ include set) additionally require `documents:read`.
   "include": ["memories", "chunks"],
   "limit": 20,
   "token_budget": 800,
-  "cursor": "..."
+  "cursor": "...",
+  "space_id": "uuid-of-space"
 }
 ```
 
@@ -352,6 +416,9 @@ include set) additionally require `documents:read`.
   `DEFAULT_TOKEN_BUDGET` (800); estimate is `max(1, ceil(chars/4))`. The first ranked
   item is always included.
 - `include` defaults to `memories` and `chunks`; projections are opt-in otherwise.
+- `space_id` scopes retrieval to one space; omit it to search all spaces. A matching
+  `filters.space_id` is also accepted, but a top-level `space_id` that disagrees with
+  `filters.space_id` returns `400 validation_error`. Unknown/foreign spaces return `404`.
 - Hybrid retrieval over text memories and document chunks: Qdrant dense + sparse BM25
   prefetch with RRF fusion (`RRF_K=60`), plus app-side lexical BM25 fused via RRF. Dense
   neighbors below `QUERY_MIN_SCORE` (default `0.55`) are excluded from fusion so unrelated
@@ -371,12 +438,12 @@ include set) additionally require `documents:read`.
   "truncated": false,
   "next_cursor": "..." ,
   "memories": [
-    {"id":"...","kind":"fact","text":"...","valid":{"from":"...","to":null,"as_of":"...","is_valid":true},
+    {"id":"...","kind":"fact","text":"...","space_id":"...","valid":{"from":"...","to":null,"as_of":"...","is_valid":true},
      "superseded_by":null,"source":"...","created_at":"...","valid_from":"...","valid_to":null,"supersedes_id":null,"score":0.03}
   ],
   "chunks": [
     {"id":"...","chunk_id":"...","document_id":"...","doc_id":"...","version_id":"...","version":1,
-     "chunk_no":0,"section":null,"title":"Runbook","text":"...","valid_from":"...","valid_to":null,"score":0.02}
+     "chunk_no":0,"section":null,"title":"Runbook","text":"...","space_id":"...","valid_from":"...","valid_to":null,"score":0.02}
   ]
 }
 ```
@@ -407,32 +474,35 @@ documents created through the API or MCP.
   "mime": "text/markdown",
   "content": "# Heading\n\nMarkdown content",
   "chunks": [{"chunk_no": 0, "text": "...", "section": "Intro"}],
-  "valid_from": "2026-01-01T00:00:00Z"
+  "valid_from": "2026-01-01T00:00:00Z",
+  "space_id": "uuid-of-space"
 }
 ```
 
 - Provide exactly one of `content` or `chunks`. Content is automatically chunked
   (headings carry `section`); explicit chunks require unique non-negative `chunk_no`.
+- `space_id` defaults to Default when omitted.
 - Supports `Idempotency-Key`.
 - Returns `201` with a document detail (version 1, `status: "current"`).
 
 #### Add version — `POST /v1/documents/{doc_id}/versions`
 
-Body fields: `content` or `chunks` (exactly one), optional `valid_from`. Supports
+Body fields: `content` or `chunks` (exactly one), optional `valid_from` and `space_id`.
+Supplying `space_id` for a document in another space returns `409 conflict`. Supports
 `Idempotency-Key`. Returns `201` with the document detail for the newly-created version
 (`status: "current"` if it is the current version).
 
 #### List — `GET /v1/documents`
 
 Query parameters: `limit` (default 50, 1..100), `cursor`, `include` (validated against
-document detail fields; list rows are fixed). Ordered `created_at DESC, id DESC`.
+document detail fields; list rows are fixed), `space_id`. Ordered `created_at DESC, id DESC`.
 Returns:
 
 ```json
 {
   "documents": [
     {"id":"uuid","title":"...","mime":"text/markdown","current_version":2,
-     "created_at":"...","valid_from":"...","valid_to":null,"updated_at":"..."}
+     "created_at":"...","valid_from":"...","valid_to":null,"updated_at":"...","space_id":"..."}
   ],
   "next_cursor": null
 }
@@ -441,7 +511,8 @@ Returns:
 #### Get — `GET /v1/documents/{doc_id}`
 
 Query parameters: `version` (1+), `as_of` (RFC 3339), `include` (allowed:
-`title,mime,current_version,version,status,valid,content,chunks,versions`). `version` and
+`space_id,title,mime,current_version,version,status,valid,content,chunks,versions`), `space_id`
+(mismatched space returns `404`). `version` and
 `as_of` are mutually exclusive (`400 validation_error`). With neither, returns the
 current version. With `as_of`, returns the version valid at that timestamp; if none,
 `404`.
@@ -451,6 +522,7 @@ Response projections (all included unless `include` is supplied):
 | Field | Description |
 |---|---|
 | `id` | Document UUID |
+| `space_id` | Space UUID |
 | `title`, `mime` | Version metadata |
 | `current_version` | Latest version number |
 | `version` | Selected version number |
@@ -462,8 +534,9 @@ Response projections (all included unless `include` is supplied):
 
 #### Delete — `DELETE /v1/documents/{doc_id}`
 
-Hard deletes the document, all versions, chunks, and external index entries. Returns
-`204`; restores/returns `503 indexing_unavailable` on external failure.
+Optional query parameter `space_id` restricts deletion to that space. Hard deletes the
+document, all versions, chunks, and external index entries. Returns `204`; restores/returns
+`503 indexing_unavailable` on external failure.
 
 ### Bulk writes
 
@@ -481,28 +554,31 @@ missing or outside the caller's tenant/user, and return:
 
 #### Memories — `POST /v1/memories/batch`
 
-Body `{"memories":[ ... ]}` (1..100 items). Each item matches `POST /v1/memories`
-(`text` required, no `triple`). Embeds all texts, commits rows and Qdrant outbox entries in
-one transaction, enforces the same supersession rules, and supports `Idempotency-Key`.
+Body `{"memories":[ ... ], "space_id": "uuid"?}` (1..100 items). Each item matches
+`POST /v1/memories` (`text` required, no `triple`), with top-level `space_id` as the fallback
+for items without their own. Embeds all texts, commits rows and Qdrant outbox entries in one
+transaction, enforces the same space/supersession rules, and supports `Idempotency-Key`.
 Returns `201 {"memories":[projection...], "count": n}`.
 
 #### Documents — `POST /v1/documents/batch`
 
-Body `{"documents":[ ... ]}` (1..25 items, max 500 chunks total). Each item matches
-`POST /v1/documents` and creates version 1. Supports `Idempotency-Key`. Returns
-`201 {"documents":[document detail...], "count": n}`.
+Body `{"documents":[ ... ], "space_id": "uuid"?}` (1..25 items, max 500 chunks total). Each
+item matches `POST /v1/documents` (top-level `space_id` is the fallback) and creates version
+1. Supports `Idempotency-Key`. Returns `201 {"documents":[document detail...], "count": n}`.
 
 #### Document versions — `POST /v1/documents/{doc_id}/versions/batch`
 
-Body `{"versions":[ ... ]}` (1..25 items, max 500 chunks total). Each item matches
-`POST /v1/documents/{doc_id}/versions`; versions apply in order and must have strictly
+Body `{"versions":[ ... ], "space_id": "uuid"?}` (1..25 items, max 500 chunks total). Each
+item matches `POST /v1/documents/{doc_id}/versions`; a top-level `space_id` must match the
+document's space (`409 conflict` otherwise). Versions apply in order and must have strictly
 increasing `valid_from` (`409 superseded` otherwise; the whole batch rolls back).
 Supports `Idempotency-Key`. Returns `201` with the document detail for the newest version.
 
 #### Deletes — `POST /v1/memories/batch-delete`, `POST /v1/documents/batch-delete`
 
-Body `{"ids":["uuid", ...]}`. Deletes rows atomically and enqueues Qdrant cleanup in the
-same transaction. Supports `Idempotency-Key`.
+Body `{"ids":["uuid", ...], "space_id": "uuid"?}`. Optional `space_id` restricts deletion
+to that space (`404` if any ID is outside it). Deletes rows atomically and enqueues Qdrant
+cleanup in the same transaction. Supports `Idempotency-Key`.
 
 ### Async imports
 
@@ -513,14 +589,15 @@ unfinished items without duplicating completed ones.
 #### Enqueue — `POST /v1/imports`
 
 ```json
-{"kind": "memories", "memories": [ ... ]}
+{"kind": "memories", "memories": [ ... ], "space_id": "uuid-of-space"}
 ```
 or
 ```json
-{"kind": "documents", "documents": [ ... ]}
+{"kind": "documents", "documents": [ ... ], "space_id": "uuid-of-space"}
 ```
 
-Provide exactly the array matching `kind` (1..5000 items). Requires `memories:write` for
+Provide exactly the array matching `kind` (1..5000 items). Optional top-level `space_id` is
+validated and used as the fallback space for each item (items may carry their own). Requires `memories:write` for
 `memories` jobs or `documents:write` for `documents` jobs. Supports `Idempotency-Key`.
 Returns `202`:
 
@@ -554,7 +631,7 @@ Streamable HTTP JSON-RPC 2.0 endpoint. `GET /mcp` returns a public discovery sum
 
 ```json
 {"name":"cue-store","version":"...","protocol":"streamable-http","protocolVersion":"2025-03-26",
- "tools":["remember","query","get_memory","list_memories","forget_memory","create_document","add_document_version","get_document","delete_document","remember_relations","query_graph","forget_relations","remember_memories","forget_memories","create_documents","add_document_versions"],
+ "tools":["remember","query","get_memory","list_memories","forget_memory","create_document","add_document_version","get_document","delete_document","remember_relations","query_graph","forget_relations","remember_memories","forget_memories","create_documents","add_document_versions","create_space","list_spaces","update_space","delete_space"],
  "protected_resource_metadata":"{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"}
 ```
 
@@ -570,22 +647,31 @@ calls include pretty-printed JSON text in `content[0].text` and the parsed objec
 
 Tool order and argument contracts (all reject unknown fields):
 
-1. `remember` — same fields as create memory (text only; requires `memories:write`). Returns memory detail.
-2. `query` — same fields as `POST /v1/query` (requires `memories:read`, plus `documents:read` if chunks included).
-3. `get_memory` — `{id, include?, as_of?}` (requires `memories:read`).
-4. `list_memories` — `{kind?, kinds?, source?, as_of?, limit?, cursor?, include?}` (requires `memories:read`).
-5. `forget_memory` — `{id}` (requires `memories:delete`); returns `{"deleted":true,"id":"..."}`.
-6. `create_document` — `{title, mime?, content?, chunks?, valid_from?}` (requires `documents:write`).
-7. `add_document_version` — `{doc_id, content?, chunks?, valid_from?}` (requires `documents:write`).
-8. `get_document` — `{doc_id, version?, as_of?, include?}` (requires `documents:read`).
-9. `delete_document` — `{doc_id}` (requires `documents:delete`); returns `{"deleted":true,"id":"..."}`.
-10. `remember_relations` — `{relations:[{subject, predicate, object, valid_from?, valid_to?, supersedes?, source?}]}` (1..100, requires `memories:write`). `subject`/`object` accept a name string or `{"id"}`; returns `{"relations":[...], "count":n}`.
-11. `query_graph` — `{entity, depth?, direction?, predicate?, as_of?, limit?}` (requires `memories:read`); same semantics and response as `POST /v1/graph/traverse`.
-12. `forget_relations` — `{ids:[uuid]}` (1..100, requires `memories:delete`); returns `{"deleted":[...], "count":n}`; missing/cross-user IDs reject the whole call.
-13. `remember_memories` — `{memories:[{kind?, text, valid_from?, valid_to?, supersedes?, source?}]}` (1..100, requires `memories:write`); same semantics as `POST /v1/memories/batch`.
-14. `forget_memories` — `{ids:[uuid]}` (1..100, requires `memories:delete`); same semantics as `POST /v1/memories/batch-delete`.
-15. `create_documents` — `{documents:[{title, mime?, content?, chunks?, valid_from?}]}` (1..25, requires `documents:write`); same semantics as `POST /v1/documents/batch`.
-16. `add_document_versions` — `{doc_id, versions:[{content?, chunks?, valid_from?}]}` (1..25, requires `documents:write`); same semantics as `POST /v1/documents/{doc_id}/versions/batch`.
+All existing tools accept an optional `space_id` argument with the same semantics as REST
+(omitted reads span all spaces; omitted writes target Default; item-level `space_id` takes
+precedence over batch-level `space_id`). Relations accept `space_id` at the tool level and
+use the same same-space supersession rules.
+
+1. `remember` — same fields as create memory (text only; requires `memories:write`) plus optional `space_id`. Returns memory detail.
+2. `query` — same fields as `POST /v1/query` (requires `memories:read`, plus `documents:read` if chunks included) including optional `space_id`.
+3. `get_memory` — `{id, include?, as_of?, space_id?}` (requires `memories:read`).
+4. `list_memories` — `{kind?, kinds?, source?, as_of?, limit?, cursor?, include?, space_id?}` (requires `memories:read`).
+5. `forget_memory` — `{id, space_id?}` (requires `memories:delete`); returns `{"deleted":true,"id":"..."}`.
+6. `create_document` — `{title, mime?, content?, chunks?, valid_from?, space_id?}` (requires `documents:write`).
+7. `add_document_version` — `{doc_id, content?, chunks?, valid_from?, space_id?}` (requires `documents:write`).
+8. `get_document` — `{doc_id, version?, as_of?, include?, space_id?}` (requires `documents:read`).
+9. `delete_document` — `{doc_id, space_id?}` (requires `documents:delete`); returns `{"deleted":true,"id":"..."}`.
+10. `remember_relations` — `{relations:[{subject, predicate, object, valid_from?, valid_to?, supersedes?, source?, space_id?}], space_id?}` (1..100, requires `memories:write`). `subject`/`object` accept a name string or `{"id"}`; returns `{"relations":[...], "count":n}`.
+11. `query_graph` — `{entity, depth?, direction?, predicate?, as_of?, limit?, space_id?, semantic?}` (requires `memories:read`); same semantics and response as `POST /v1/graph/traverse`.
+12. `forget_relations` — `{ids:[uuid], space_id?}` (1..100, requires `memories:delete`); returns `{"deleted":[...], "count":n}`; missing/cross-user IDs reject the whole call.
+13. `remember_memories` — `{memories:[{kind?, text, valid_from?, valid_to?, supersedes?, source?, space_id?}], space_id?}` (1..100, requires `memories:write`); same semantics as `POST /v1/memories/batch`.
+14. `forget_memories` — `{ids:[uuid], space_id?}` (1..100, requires `memories:delete`); same semantics as `POST /v1/memories/batch-delete`.
+15. `create_documents` — `{documents:[{title, mime?, content?, chunks?, valid_from?, space_id?}], space_id?}` (1..25, requires `documents:write`); same semantics as `POST /v1/documents/batch`.
+16. `add_document_versions` — `{doc_id, versions:[{content?, chunks?, valid_from?, space_id?}], space_id?}` (1..25, requires `documents:write`); same semantics as `POST /v1/documents/{doc_id}/versions/batch`.
+17. `create_space` — `{name, description?}` (requires authentication only); returns `{"space":{...}}`.
+18. `list_spaces` — `{}`; returns `{"spaces":[...]}`.
+19. `update_space` — `{id, name?, description?}` (at least one; Default returns error); returns `{"space":{...}}`.
+20. `delete_space` — `{id}`; cascades and cleans all stores; Default returns error; returns `{"deleted":true,"id":"..."}`.
 
 ## Auth and OAuth routes
 

@@ -32,6 +32,15 @@ export type AdminUser = {
   created_at: string
 }
 
+export type Space = {
+  id: string
+  name: string
+  description: string | null
+  is_default: boolean
+  created_at: string
+  updated_at: string
+}
+
 export type StorageStats = {
   memories: number
   kinds: {
@@ -141,6 +150,7 @@ export type QueryRequest = {
   limit?: number
   token_budget?: number
   cursor?: string
+  space_id?: string
 }
 
 export type GraphEndpoint = {
@@ -204,6 +214,7 @@ export type GraphTraverseRequest = {
   predicate?: string
   as_of?: string
   limit?: number
+  space_id?: string
 }
 
 export class ApiError extends Error {
@@ -288,7 +299,18 @@ export const api = {
   whoami: () => req<Whoami>('/v1/whoami'),
   version: () => req<{ version: string; repo?: string; git_sha?: string }>('/version'),
   logout: () => req<void>('/auth/logout', { method: 'POST', skipRefresh: true }),
-  stats: () => req<StorageStats>('/v1/stats'),
+  stats: (spaceId?: string) =>
+    req<StorageStats>(`/v1/stats${qs({ space_id: spaceId })}`),
+  spaces: () => req<{ spaces: Space[] }>('/v1/spaces'),
+  createSpace: (body: { name: string; description?: string }) =>
+    req<{ space: Space }>('/v1/spaces', { method: 'POST', body: JSON.stringify(body) }),
+  updateSpace: (id: string, body: { name?: string; description?: string }) =>
+    req<{ space: Space }>(`/v1/spaces/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteSpace: (id: string) =>
+    req<void>(`/v1/spaces/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   adminUsers: (q: string) => req<{ users: AdminUser[] }>(`/v1/admin/users${qs({ q })}`),
   query: (body: QueryRequest) =>
     req<QueryResponse>('/v1/query', { method: 'POST', body: JSON.stringify(body) }),

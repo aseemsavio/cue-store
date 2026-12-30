@@ -17,11 +17,12 @@ use crate::error::ApiError;
 use crate::memories;
 use crate::models::{
     includes_from_vec, parse_time_field, AddVersionRequest, CreateDocumentRequest,
-    CreateMemoryRequest, CreateRelationRequest, QueryRequest, TraverseRequest,
-    DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES,
+    CreateMemoryRequest, CreateRelationRequest, CreateSpaceRequest, QueryRequest, TraverseRequest,
+    UpdateSpaceRequest, DOCUMENT_GET_INCLUDES, MEMORY_GET_INCLUDES,
 };
 use crate::query;
 use crate::relations;
+use crate::spaces;
 
 fn schema_entity_ref() -> Value {
     json!({
@@ -47,7 +48,8 @@ fn schema_relation() -> Value {
             "valid_from": {"type": "string"},
             "valid_to": {"type": "string"},
             "supersedes": {"type": "string"},
-            "source": {"type": "string"}
+            "source": {"type": "string"},
+            "space_id": {"type": "string"}
         },
         "required": ["subject", "predicate", "object"],
         "additionalProperties": false
@@ -63,7 +65,8 @@ fn schema_memory_item() -> Value {
             "valid_from": {"type": "string"},
             "valid_to": {"type": "string"},
             "supersedes": {"type": "string"},
-            "source": {"type": "string"}
+            "source": {"type": "string"},
+            "space_id": {"type": "string"}
         },
         "required": ["text"],
         "additionalProperties": false
@@ -78,7 +81,8 @@ fn schema_document_item() -> Value {
             "mime": {"type": "string"},
             "content": {"type": "string"},
             "chunks": {"type": "array", "items": schema_chunk()},
-            "valid_from": {"type": "string"}
+            "valid_from": {"type": "string"},
+            "space_id": {"type": "string"}
         },
         "required": ["title"],
         "additionalProperties": false
@@ -91,7 +95,8 @@ fn schema_version_item() -> Value {
         "properties": {
             "content": {"type": "string"},
             "chunks": {"type": "array", "items": schema_chunk()},
-            "valid_from": {"type": "string"}
+            "valid_from": {"type": "string"},
+            "space_id": {"type": "string"}
         },
         "additionalProperties": false
     })
@@ -123,7 +128,8 @@ pub fn tool_list() -> Value {
                     "valid_from": {"type": "string"},
                     "valid_to": {"type": "string"},
                     "supersedes": {"type": "string"},
-                    "source": {"type": "string"}
+                    "source": {"type": "string"},
+                    "space_id": {"type": "string"}
                 },
                 "additionalProperties": false
             }),
@@ -140,7 +146,8 @@ pub fn tool_list() -> Value {
                         "properties": {
                             "kinds": {"type": "array", "items": {"type": "string"}},
                             "ids": {"type": "array", "items": {"type": "string"}},
-                            "source": {"type": "string"}
+                            "source": {"type": "string"},
+                            "space_id": {"type": "string"}
                         },
                         "additionalProperties": false
                     },
@@ -152,7 +159,8 @@ pub fn tool_list() -> Value {
                     "include": {"type": "array", "items": {"type": "string", "enum": ["memories", "chunks"]}},
                     "limit": {"type": "integer", "minimum": 1},
                     "token_budget": {"type": "integer", "minimum": 1},
-                    "cursor": {"type": "string"}
+                    "cursor": {"type": "string"},
+                    "space_id": {"type": "string"}
                 },
                 "additionalProperties": false
             }),
@@ -165,7 +173,8 @@ pub fn tool_list() -> Value {
                 "properties": {
                     "id": {"type": "string"},
                     "include": {"type": "array", "items": {"type": "string", "enum": MEMORY_GET_INCLUDES}},
-                    "as_of": {"type": "string"}
+                    "as_of": {"type": "string"},
+                    "space_id": {"type": "string"}
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -183,7 +192,8 @@ pub fn tool_list() -> Value {
                     "as_of": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "cursor": {"type": "string"},
-                    "include": {"type": "array", "items": {"type": "string", "enum": MEMORY_GET_INCLUDES}}
+                    "include": {"type": "array", "items": {"type": "string", "enum": MEMORY_GET_INCLUDES}},
+                    "space_id": {"type": "string"}
                 },
                 "additionalProperties": false
             }),
@@ -193,7 +203,7 @@ pub fn tool_list() -> Value {
             "Permanently delete a memory by id",
             json!({
                 "type": "object",
-                "properties": {"id": {"type": "string"}},
+                "properties": {"id": {"type": "string"}, "space_id": {"type": "string"}},
                 "required": ["id"],
                 "additionalProperties": false
             }),
@@ -208,7 +218,8 @@ pub fn tool_list() -> Value {
                     "mime": {"type": "string"},
                     "content": {"type": "string"},
                     "chunks": {"type": "array", "items": schema_chunk()},
-                    "valid_from": {"type": "string"}
+                    "valid_from": {"type": "string"},
+                    "space_id": {"type": "string"}
                 },
                 "required": ["title"],
                 "additionalProperties": false
@@ -223,7 +234,8 @@ pub fn tool_list() -> Value {
                     "doc_id": {"type": "string"},
                     "content": {"type": "string"},
                     "chunks": {"type": "array", "items": schema_chunk()},
-                    "valid_from": {"type": "string"}
+                    "valid_from": {"type": "string"},
+                    "space_id": {"type": "string"}
                 },
                 "required": ["doc_id"],
                 "additionalProperties": false
@@ -238,7 +250,8 @@ pub fn tool_list() -> Value {
                     "doc_id": {"type": "string"},
                     "version": {"type": "integer", "minimum": 1},
                     "as_of": {"type": "string"},
-                    "include": {"type": "array", "items": {"type": "string", "enum": DOCUMENT_GET_INCLUDES}}
+                    "include": {"type": "array", "items": {"type": "string", "enum": DOCUMENT_GET_INCLUDES}},
+                    "space_id": {"type": "string"}
                 },
                 "required": ["doc_id"],
                 "additionalProperties": false
@@ -249,7 +262,7 @@ pub fn tool_list() -> Value {
             "Permanently delete a document and all of its versions and chunks",
             json!({
                 "type": "object",
-                "properties": {"doc_id": {"type": "string"}},
+                "properties": {"doc_id": {"type": "string"}, "space_id": {"type": "string"}},
                 "required": ["doc_id"],
                 "additionalProperties": false
             }),
@@ -265,7 +278,8 @@ pub fn tool_list() -> Value {
                         "items": schema_relation(),
                         "minItems": 1,
                         "maxItems": 100
-                    }
+                    },
+                    "space_id": {"type": "string"}
                 },
                 "required": ["relations"],
                 "additionalProperties": false
@@ -273,7 +287,7 @@ pub fn tool_list() -> Value {
         ),
         (
             "query_graph",
-            "Query relations around an entity via 1-2 hop traversal with direction, predicate and as-of filters",
+            "Query relations around an entity via 1-2 hop traversal with direction, predicate and as-of filters; semantic=true resolves the entity name via hybrid semantic entity search",
             json!({
                 "type": "object",
                 "properties": {
@@ -282,7 +296,9 @@ pub fn tool_list() -> Value {
                     "direction": {"type": "string", "enum": ["out", "in", "both"]},
                     "predicate": {"type": "string"},
                     "as_of": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "space_id": {"type": "string"},
+                    "semantic": {"type": "boolean"}
                 },
                 "required": ["entity"],
                 "additionalProperties": false
@@ -299,7 +315,8 @@ pub fn tool_list() -> Value {
                         "items": {"type": "string"},
                         "minItems": 1,
                         "maxItems": 100
-                    }
+                    },
+                    "space_id": {"type": "string"}
                 },
                 "required": ["ids"],
                 "additionalProperties": false
@@ -316,7 +333,8 @@ pub fn tool_list() -> Value {
                         "items": schema_memory_item(),
                         "minItems": 1,
                         "maxItems": 100
-                    }
+                    },
+                    "space_id": {"type": "string"}
                 },
                 "required": ["memories"],
                 "additionalProperties": false
@@ -333,7 +351,8 @@ pub fn tool_list() -> Value {
                         "items": {"type": "string"},
                         "minItems": 1,
                         "maxItems": 100
-                    }
+                    },
+                    "space_id": {"type": "string"}
                 },
                 "required": ["ids"],
                 "additionalProperties": false
@@ -350,7 +369,8 @@ pub fn tool_list() -> Value {
                         "items": schema_document_item(),
                         "minItems": 1,
                         "maxItems": 25
-                    }
+                    },
+                    "space_id": {"type": "string"}
                 },
                 "required": ["documents"],
                 "additionalProperties": false
@@ -368,9 +388,56 @@ pub fn tool_list() -> Value {
                         "items": schema_version_item(),
                         "minItems": 1,
                         "maxItems": 25
-                    }
+                    },
+                    "space_id": {"type": "string"}
                 },
                 "required": ["doc_id", "versions"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "create_space",
+            "Create a named space for organizing memories and documents",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "description": {"type": "string"}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "list_spaces",
+            "List your spaces including the immutable Default space",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "update_space",
+            "Rename or update the description of a non-Default space",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "delete_space",
+            "Delete a non-Default space and its memories, documents, chunks and indexes",
+            json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
                 "additionalProperties": false
             }),
         ),
@@ -415,6 +482,13 @@ fn parse_uuid_arg(raw: &str, field: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw.trim()).map_err(|_| ApiError::validation(format!("{field} must be a UUID")))
 }
 
+fn optional_uuid_arg(raw: Option<&str>, field: &str) -> Result<Option<Uuid>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => Ok(Some(parse_uuid_arg(v, field)?)),
+        None => Ok(None),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetMemoryArgs {
@@ -423,6 +497,8 @@ struct GetMemoryArgs {
     include: Option<Vec<String>>,
     #[serde(default)]
     as_of: Option<String>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -442,12 +518,26 @@ struct ListMemoriesArgs {
     cursor: Option<String>,
     #[serde(default)]
     include: Option<Vec<String>>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdArgs {
     id: String,
+    #[serde(default)]
+    space_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSpaceArgs {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -460,6 +550,8 @@ struct AddVersionArgs {
     chunks: Option<Vec<crate::models::ChunkInput>>,
     #[serde(default)]
     valid_from: Option<String>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -472,18 +564,24 @@ struct GetDocumentArgs {
     as_of: Option<String>,
     #[serde(default)]
     include: Option<Vec<String>>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocIdArgs {
     doc_id: String,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RememberRelationsArgs {
     relations: Vec<CreateRelationRequest>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -500,30 +598,42 @@ struct QueryGraphArgs {
     as_of: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    semantic: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForgetRelationsArgs {
     ids: Vec<String>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RememberMemoriesArgs {
     memories: Vec<CreateMemoryRequest>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForgetMemoriesArgs {
     ids: Vec<String>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateDocumentsArgs {
     documents: Vec<CreateDocumentRequest>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,6 +641,8 @@ struct CreateDocumentsArgs {
 struct AddDocumentVersionsArgs {
     doc_id: String,
     versions: Vec<crate::models::AddVersionRequest>,
+    #[serde(default)]
+    space_id: Option<String>,
 }
 
 async fn call_tool(
@@ -573,7 +685,9 @@ async fn call_tool(
             };
             let as_of = parse_time_field(a.as_of.as_deref(), "as_of")?
                 .unwrap_or_else(OffsetDateTime::now_utc);
-            let row = memories::get_memory_row(state, actor, id).await?;
+            let requested = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let space_filter = spaces::resolve_read_space(state, actor, requested).await?;
+            let row = memories::get_memory_row_in_space(state, actor, id, space_filter).await?;
             let v = memories::memory_detail_json(state, &row, &include, as_of).await;
             Ok(tool_ok(v))
         }
@@ -602,6 +716,9 @@ async fn call_tool(
             if let Some(inc) = a.include {
                 params.insert("include".into(), inc.join(","));
             }
+            if let Some(s) = a.space_id {
+                params.insert("space_id".into(), s);
+            }
             let out = api::mcp_list_memories(state, actor, &params).await?;
             Ok(tool_ok(out))
         }
@@ -609,7 +726,9 @@ async fn call_tool(
             actor.require(auth::PERM_MEMORIES_DELETE)?;
             let a: IdArgs = parse_args(args)?;
             let id = parse_uuid_arg(&a.id, "id")?;
-            memories::delete_memory(state, actor, id).await?;
+            let requested = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let space_filter = spaces::resolve_read_space(state, actor, requested).await?;
+            memories::delete_memory(state, actor, id, space_filter).await?;
             Ok(tool_ok(json!({"deleted": true, "id": id})))
         }
         "create_document" => {
@@ -621,6 +740,7 @@ async fn call_tool(
                 actor,
                 doc.id,
                 &DetailOptions {
+                    space_id: None,
                     version: None,
                     as_of: None,
                     include: Vec::new(),
@@ -638,6 +758,7 @@ async fn call_tool(
                 content: a.content,
                 chunks: a.chunks,
                 valid_from: a.valid_from,
+                space_id: optional_uuid_arg(a.space_id.as_deref(), "space_id")?,
             };
             let (_doc, ver) = documents::add_document_version(state, actor, doc_id, &req).await?;
             let v = documents::document_detail(
@@ -645,6 +766,7 @@ async fn call_tool(
                 actor,
                 doc_id,
                 &DetailOptions {
+                    space_id: None,
                     version: Some(ver.version),
                     as_of: None,
                     include: Vec::new(),
@@ -674,11 +796,14 @@ async fn call_tool(
                 ),
                 Some(list) => (includes_from_vec(Some(&list), DOCUMENT_GET_INCLUDES)?, true),
             };
+            let requested = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let space_filter = spaces::resolve_read_space(state, actor, requested).await?;
             let v = documents::document_detail(
                 state,
                 actor,
                 doc_id,
                 &DetailOptions {
+                    space_id: space_filter,
                     version: a.version,
                     as_of,
                     include,
@@ -692,13 +817,16 @@ async fn call_tool(
             actor.require(auth::PERM_DOCUMENTS_DELETE)?;
             let a: DocIdArgs = parse_args(args)?;
             let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
-            documents::delete_document(state, actor, doc_id).await?;
+            let requested = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let space_filter = spaces::resolve_read_space(state, actor, requested).await?;
+            documents::delete_document(state, actor, doc_id, space_filter).await?;
             Ok(tool_ok(json!({"deleted": true, "id": doc_id})))
         }
         "remember_relations" => {
             actor.require(auth::PERM_MEMORIES_WRITE)?;
             let a: RememberRelationsArgs = parse_args(args)?;
-            let rows = relations::create_relations(state, actor, &a.relations).await?;
+            let batch_space = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let rows = relations::create_relations(state, actor, &a.relations, batch_space).await?;
             let now = OffsetDateTime::now_utc();
             let items: Vec<Value> = rows
                 .iter()
@@ -716,6 +844,8 @@ async fn call_tool(
                 predicate: a.predicate,
                 as_of: a.as_of,
                 limit: a.limit,
+                space_id: optional_uuid_arg(a.space_id.as_deref(), "space_id")?,
+                semantic: a.semantic,
             };
             let out = relations::traverse_relations(state, actor, &req).await?;
             Ok(tool_ok(out))
@@ -736,13 +866,17 @@ async fn call_tool(
             for raw in &a.ids {
                 ids.push(parse_uuid_arg(raw, "ids")?);
             }
-            let deleted = relations::delete_relations(state, actor, &ids).await?;
+            let requested = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let space_filter = spaces::resolve_read_space(state, actor, requested).await?;
+            let deleted = relations::delete_relations(state, actor, &ids, space_filter).await?;
             Ok(tool_ok(json!({"deleted": deleted, "count": deleted.len()})))
         }
         "remember_memories" => {
             actor.require(auth::PERM_MEMORIES_WRITE)?;
             let a: RememberMemoriesArgs = parse_args(args)?;
-            let out = memories::create_memories_batch(state, actor, &a.memories, None).await?;
+            let batch_space = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let out = memories::create_memories_batch(state, actor, &a.memories, batch_space, None)
+                .await?;
             Ok(tool_ok(out))
         }
         "forget_memories" => {
@@ -762,23 +896,63 @@ async fn call_tool(
                 ids.push(parse_uuid_arg(raw, "ids")?);
             }
             let batch_id = Uuid::now_v7().to_string();
-            let out = memories::delete_memories_batch(state, actor, &ids, &batch_id, None).await?;
+            let requested = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let space_filter = spaces::resolve_read_space(state, actor, requested).await?;
+            let out =
+                memories::delete_memories_batch(state, actor, &ids, &batch_id, space_filter, None)
+                    .await?;
             Ok(tool_ok(out))
         }
         "create_documents" => {
             actor.require(auth::PERM_DOCUMENTS_WRITE)?;
             let a: CreateDocumentsArgs = parse_args(args)?;
-            let out = documents::create_documents_batch(state, actor, &a.documents, None).await?;
+            let batch_space = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let out =
+                documents::create_documents_batch(state, actor, &a.documents, batch_space, None)
+                    .await?;
             Ok(tool_ok(out))
         }
         "add_document_versions" => {
             actor.require(auth::PERM_DOCUMENTS_WRITE)?;
             let a: AddDocumentVersionsArgs = parse_args(args)?;
             let doc_id = parse_uuid_arg(&a.doc_id, "doc_id")?;
-            let out =
-                documents::add_document_versions_batch(state, actor, doc_id, &a.versions, None)
-                    .await?;
+            let space_filter = optional_uuid_arg(a.space_id.as_deref(), "space_id")?;
+            let out = documents::add_document_versions_batch(
+                state,
+                actor,
+                doc_id,
+                &a.versions,
+                space_filter,
+                None,
+            )
+            .await?;
             Ok(tool_ok(out))
+        }
+        "create_space" => {
+            let req: CreateSpaceRequest = parse_args(args)?;
+            let out = spaces::create_space(state, actor, &req).await?;
+            Ok(tool_ok(out))
+        }
+        "list_spaces" => {
+            let _ = spaces::ensure_default_space(state, actor).await?;
+            let out = spaces::list_spaces(state, actor).await?;
+            Ok(tool_ok(out))
+        }
+        "update_space" => {
+            let a: UpdateSpaceArgs = parse_args(args)?;
+            let id = parse_uuid_arg(&a.id, "id")?;
+            let req = UpdateSpaceRequest {
+                name: a.name,
+                description: a.description,
+            };
+            let out = spaces::update_space(state, actor, id, &req).await?;
+            Ok(tool_ok(out))
+        }
+        "delete_space" => {
+            let a: IdArgs = parse_args(args)?;
+            let id = parse_uuid_arg(&a.id, "id")?;
+            spaces::delete_space(state, actor, id).await?;
+            Ok(tool_ok(json!({"deleted": true, "id": id})))
         }
         other => Err(ApiError::NotFound(format!("unknown tool: {other}"))),
     }
@@ -906,6 +1080,10 @@ pub async fn handle_mcp(
                 "forget_memories",
                 "create_documents",
                 "add_document_versions",
+                "create_space",
+                "list_spaces",
+                "update_space",
+                "delete_space",
             ]
             .contains(&name);
             if !known {
@@ -980,10 +1158,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_has_exact_sixteen_tools() {
+    fn tool_catalog_has_exact_twenty_tools() {
         let list = tool_list();
         let arr = list.as_array().expect("tool array");
-        assert_eq!(arr.len(), 16);
+        assert_eq!(arr.len(), 20);
         let names: Vec<&str> = arr
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
@@ -1006,7 +1184,11 @@ mod tests {
                 "remember_memories",
                 "forget_memories",
                 "create_documents",
-                "add_document_versions"
+                "add_document_versions",
+                "create_space",
+                "list_spaces",
+                "update_space",
+                "delete_space"
             ]
         );
         for t in arr {
