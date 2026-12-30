@@ -170,6 +170,7 @@ type EntityNodeData = {
   degree: number
   loading: boolean
   selected: boolean
+  connected: boolean
 }
 
 type EntityNode = Node<EntityNodeData, 'entity'>
@@ -178,8 +179,8 @@ const EntityNodeView = memo(function EntityNodeView({ data }: NodeProps<EntityNo
   return (
     <div
       className={`gnode ${data.selected ? 'is-selected' : ''} ${
-        data.loading ? 'is-loading' : ''
-      }`}
+        data.connected ? 'is-connected' : ''
+      } ${data.loading ? 'is-loading' : ''}`}
     >
       <span className="gnode-avatar" aria-hidden="true">
         {initialsOf(data.name)}
@@ -573,6 +574,20 @@ function GraphCanvas() {
     const geometry = layoutRelationGeometry(relationInputs, effectivePositions)
     relationGeometryRef.current = geometry
 
+    const connectedNodes = new Set<string>()
+    if (selectedId) {
+      for (const group of groups.values()) {
+        if (group.source === selectedId) connectedNodes.add(group.target)
+        if (group.target === selectedId) connectedNodes.add(group.source)
+      }
+    } else if (selectedGroupKey) {
+      const selectedGroup = groups.get(selectedGroupKey)
+      if (selectedGroup) {
+        connectedNodes.add(selectedGroup.source)
+        connectedNodes.add(selectedGroup.target)
+      }
+    }
+
     const nextNodes: EntityNode[] = []
     for (const [id, entity] of store.entities) {
       if (focusedNodes && !focusedNodes.has(id)) continue
@@ -589,6 +604,7 @@ function GraphCanvas() {
           degree: degree.get(id) ?? 0,
           loading: store.loading.has(id),
           selected: selectedId === id,
+          connected: selectedId !== id && connectedNodes.has(id),
         },
         draggable: false,
         selectable: false,
